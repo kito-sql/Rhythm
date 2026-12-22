@@ -17,3 +17,6 @@ captures/
 *.class
 *.jks
 *.keystore
+
+# Local tooling
+.freebuff/
