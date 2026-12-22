@@ -1,8 +1,10 @@
 package com.rhythm.app.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -56,7 +59,9 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.rhythm.app.data.AppTheme
 import com.rhythm.app.data.Settings
 import com.rhythm.app.data.resolveWeekStart
@@ -76,8 +81,11 @@ import com.rhythm.core.starterPacks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.format.TextStyle
+import java.util.Date
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -90,8 +98,14 @@ fun SettingsScreen(
     onUpdateReduceMotion: (Boolean) -> Unit,
     onExportJson: suspend () -> String,
     onImportJson: (String) -> Unit,
+    onUpdateWeekStart: (Int?) -> Unit,
     onImportStarterPack: (List<Pair<StarterItem, SeedChoice>>) -> Unit,
     onShowMessage: (String) -> Unit,
+    pendingRestore: PendingRestore? = null,
+    onConfirmRestore: () -> Unit = {},
+    onCancelRestore: () -> Unit = {},
+    hasSafetyCopy: Boolean = false,
+    onUndoRestore: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = RhythmDesign.colors
@@ -108,7 +122,7 @@ fun SettingsScreen(
             onUpdateReminder(true, settings.reminderMinute)
         } else {
             onUpdateReminder(false, settings.reminderMinute)
-            onShowMessage("Notification permission declined — reminders stay off")
+            onShowMessage("Notification permission declined — reminders stay off. You can allow it in system settings.")
         }
     }
 
@@ -163,7 +177,12 @@ fun SettingsScreen(
     val weekStartName = remember(settings.weekStartDayOfWeek) {
         resolveWeekStart(settings).getDisplayName(TextStyle.FULL, Locale.getDefault())
     }
-    val weekStartSource = if (settings.weekStartDayOfWeek == null) "Device locale" else "Custom"
+    // Rechecked whenever the user comes back, e.g. from system settings.
+    var notificationsBlocked by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(settings.reminderOn) {
+        notificationsBlocked = settings.reminderOn && !NotificationManagerCompat.from(context).areNotificationsEnabled()
+        onPauseOrDispose { }
+    }
 
     val switchColors = SwitchDefaults.colors(
         checkedThumbColor = c.accentInk,
@@ -248,7 +267,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Reduce motion", style = MaterialTheme.typography.titleMedium, color = c.ink)
                             Text(
-                                "Skips the strip animation when marking Done",
+                                "Turns off row and tab animations",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = c.ink2,
                             )
@@ -313,6 +332,20 @@ fun SettingsScreen(
                     }
                     HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
 
+                    if (notificationsBlocked) {
+                        ActionRow(
+                            title = "Notifications are blocked",
+                            subtitle = "Reminders can't appear. Tap to open system settings.",
+                            onClick = {
+                                context.startActivity(
+                                    Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                        .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName),
+                                )
+                            },
+                        )
+                        HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -332,7 +365,7 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = formatMinutesAsClock(settings.reminderMinute),
+                                text = formatMinutesAsClock(context, settings.reminderMinute),
                                 style = MaterialTheme.typography.titleMedium.tabular(),
                                 color = if (settings.reminderOn) c.accent else c.ink2,
                             )
@@ -368,31 +401,27 @@ fun SettingsScreen(
                     }
                     HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
 
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text("Week starts on", style = MaterialTheme.typography.titleMedium, color = c.ink)
+                        SettingsPillSelector(
+                            options = listOf(null, DayOfWeek.SATURDAY, DayOfWeek.SUNDAY, DayOfWeek.MONDAY).map { day ->
+                                day?.value to (day?.getDisplayName(TextStyle.SHORT, Locale.getDefault()) ?: "Auto")
+                            },
+                            selected = settings.weekStartDayOfWeek,
+                            onSelect = onUpdateWeekStart,
+                        )
+                        if (settings.weekStartDayOfWeek == null) {
                             Text(
-                                text = "Week start",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = c.ink,
-                            )
-                            Text(
-                                text = weekStartSource,
+                                text = "Auto follows your phone's region: $weekStartName.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = c.ink2,
                             )
                         }
-                        Text(
-                            text = weekStartName,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = c.ink2,
-                        )
                     }
                 }
             }
@@ -447,11 +476,19 @@ fun SettingsScreen(
                     HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
                     ActionRow(
                         title = "Restore JSON backup",
-                        subtitle = "Import rhythms and logs from a backup file",
+                        subtitle = "Replace everything with a backup file",
                         onClick = {
                             importLauncher.launch(arrayOf("application/json", "text/*"))
                         },
                     )
+                    if (hasSafetyCopy) {
+                        HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                        ActionRow(
+                            title = "Undo last restore",
+                            subtitle = "Bring back what the last restore replaced",
+                            onClick = onUndoRestore,
+                        )
+                    }
                 }
             }
 
@@ -473,7 +510,7 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Offline-first · no accounts, no ads, no tracking.",
+                        text = "Works offline. No account, no ads, no tracking. If Android backup is on, your phone includes Rhythm in it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.ink2,
                     )
@@ -489,6 +526,36 @@ fun SettingsScreen(
             onConfirm = { newMinute ->
                 onUpdateReminder(settings.reminderOn, newMinute)
                 showTimePicker = false
+            },
+        )
+    }
+
+    pendingRestore?.let { pending ->
+        val date = pending.exportedAtMs?.let {
+            " from ${DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it))}"
+        }.orEmpty()
+        AlertDialog(
+            onDismissRequest = onCancelRestore,
+            containerColor = c.surfaceCard,
+            tonalElevation = 0.dp,
+            title = { Text("Replace everything?", color = c.ink) },
+            text = {
+                Text(
+                    "Your ${pending.currentRhythmCount} rhythms and ${pending.currentLogCount} logs will be replaced by " +
+                        "${pending.rhythmCount} rhythms and ${pending.logCount} logs$date. " +
+                        "A copy is kept so you can undo this.",
+                    color = c.ink2,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onConfirmRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Replace", color = c.driftText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Cancel", color = c.ink2)
+                }
             },
         )
     }

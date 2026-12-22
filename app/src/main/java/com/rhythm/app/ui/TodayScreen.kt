@@ -1,12 +1,6 @@
 package com.rhythm.app.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -50,25 +45,22 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -78,11 +70,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rhythm.app.ui.components.ArrowRightIcon
 import com.rhythm.app.ui.components.ChevronRightIcon
+import com.rhythm.app.ui.components.PastDayChips
 import com.rhythm.app.ui.components.PlusIcon
 import com.rhythm.app.ui.components.PulseLogoMark
 import com.rhythm.app.ui.components.RhythmCheckCircle
@@ -108,10 +99,6 @@ import com.rhythm.core.RoomSize
 import com.rhythm.core.TodayItem
 import com.rhythm.core.TodayPlan
 import java.time.LocalTime
-import kotlin.math.max
-import kotlin.math.roundToInt
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -126,7 +113,10 @@ fun TodayScreen(
     onAcceptOffer: (Offer) -> Unit,
     onHideOffer: (Offer) -> Unit,
     onSnoozeDrifting: (keepIds: Set<String>) -> Unit,
-    onAddAndLogMemory: (name: String) -> Unit,
+    onQuickLog: (Rhythm, Mode, day: Int) -> Unit,
+    onAddAndLogMemory: (name: String, day: Int) -> Unit,
+    quickLogRequested: Boolean = false,
+    onQuickLogClosed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = RhythmDesign.colors
@@ -136,7 +126,12 @@ fun TodayScreen(
     var showQuickLog by rememberSaveable { mutableStateOf(false) }
     var showEaseBackIn by rememberSaveable { mutableStateOf(false) }
 
-    val greeting = remember(plan.today) { timeOfDayGreeting() }
+    LaunchedEffect(quickLogRequested) { if (quickLogRequested) showQuickLog = true }
+    val closeQuickLog = {
+        showQuickLog = false
+        onQuickLogClosed()
+    }
+
     val summaryText = if (plan.needCount > 0) {
         val verb = if (plan.needCount == 1) "needs" else "need"
         "${plan.needCount} $verb you · ${plan.calmCount} calm"
@@ -167,11 +162,8 @@ fun TodayScreen(
             item(key = "greeting") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = greeting,
-                        style = MaterialTheme.typography.headlineLarge.copy(
-                            fontSize = 30.sp,
-                            lineHeight = 34.sp,
-                        ),
+                        text = timeOfDayGreeting(),
+                        style = MaterialTheme.typography.headlineMedium,
                         color = c.ink,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -196,72 +188,11 @@ fun TodayScreen(
                 }
             }
 
-            // Rounded hairline Light / Normal / Full pill capsule
+            // How much to show today, with the state meter it caps
             item(key = "room_capsule") {
-                RoomSegmentedCapsule(
-                    selected = plan.room,
-                    onSelect = onRoomChange,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-
-            // Compact matte summary card with honest steady gauge derived from TodayPlan
-            item(key = "freshness_card") {
-                FreshnessSummaryCard(
-                    plan = plan,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                )
-            }
-
-            // "Today" section header + "See all ->" action
-            item(key = "today_header") {
-                val actionLabel = when {
-                    plan.waitingCount > 0 -> "See all"
-                    allActiveItems.size > plan.items.size -> "See all"
-                    allActiveItems.isNotEmpty() -> "Quick log"
-                    else -> null
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp, bottom = 0.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "Today",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = c.ink,
-                    )
-                    if (actionLabel != null) {
-                        Row(
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(
-                                    role = Role.Button,
-                                    onClick = {
-                                        if (plan.waitingCount > 0) {
-                                            onRoomChange(RoomSize.FULL)
-                                        } else {
-                                            showQuickLog = true
-                                        }
-                                    },
-                                )
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = actionLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = c.accent,
-                            )
-                            ArrowRightIcon(size = 15.dp, tint = c.accent)
-                        }
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    StateMeter(plan)
+                    RoomSegmentedCapsule(selected = plan.room, onSelect = onRoomChange)
                 }
             }
 
@@ -283,7 +214,7 @@ fun TodayScreen(
             items(plan.items, key = { it.rhythm.id }) { item ->
                 TodayRowCard(
                     item = item,
-                    animationsOff = animationsOff,
+                    modifier = if (animationsOff) Modifier else Modifier.animateItem(),
                     onDone = { mode -> onMarkDone(item.rhythm, mode) },
                     onSkip = { onSkip(item.rhythm) },
                 )
@@ -292,12 +223,7 @@ fun TodayScreen(
             // Waiting footer when room cap hides additional items
             if (plan.waitingCount > 0) {
                 item(key = "waiting_footer") {
-                    Text(
-                        text = "${plan.waitingCount} more can wait until tomorrow",
-                        style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = c.ink2,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
+                    WaitingFooter(plan = plan, onShowAll = { onRoomChange(RoomSize.FULL) })
                 }
             }
 
@@ -309,13 +235,13 @@ fun TodayScreen(
                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 20.dp),
                     ) {
                         Text(
-                            text = "Everything is fresh",
+                            text = if (allActiveItems.isEmpty()) "Nothing to track yet" else "Nothing left for today",
                             style = MaterialTheme.typography.titleMedium,
                             color = c.ink,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Take the rest of today off.",
+                            text = if (allActiveItems.isEmpty()) "Tap + to log something you did." else "Take the rest of today off.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = c.ink2,
                         )
@@ -350,14 +276,15 @@ fun TodayScreen(
     if (showQuickLog) {
         QuickLogSheet(
             items = allActiveItems,
-            onDismiss = { showQuickLog = false },
-            onLog = { rhythm, mode ->
-                onMarkDone(rhythm, mode)
-                showQuickLog = false
+            today = plan.today,
+            onDismiss = closeQuickLog,
+            onLog = { rhythm, mode, day ->
+                onQuickLog(rhythm, mode, day)
+                closeQuickLog()
             },
-            onCreateAndLogMemory = { name ->
-                onAddAndLogMemory(name)
-                showQuickLog = false
+            onCreateAndLogMemory = { name, day ->
+                onAddAndLogMemory(name, day)
+                closeQuickLog()
             },
         )
     }
@@ -377,7 +304,7 @@ fun TodayScreen(
 private fun timeOfDayGreeting(): String {
     val hour = LocalTime.now().hour
     return when {
-        hour < 12 -> "Good morning!"
+        hour < 12 -> "Good morning"
         hour < 17 -> "Good afternoon"
         else -> "Good evening"
     }
@@ -494,175 +421,52 @@ private fun RoomSegmentedCapsule(
     }
 }
 
+/** Slim calm / due / late bar. The counts are already in the line above, so it is decorative to TalkBack. */
 @Composable
-private fun FreshnessSummaryCard(
-    plan: TodayPlan,
-    modifier: Modifier = Modifier,
-) {
+private fun StateMeter(plan: TodayPlan) {
     val c = RhythmDesign.colors
-    val steady = plan.calmCount
-    val total = plan.calmCount + plan.needCount
-    val hasRhythms = total > 0
-    val ratio = if (hasRhythms) (steady.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-    val percent = if (hasRhythms) ((steady * 100f) / total).roundToInt() else 0
-    val description = if (hasRhythms) {
-        "$percent percent steady: $steady of $total rhythms calm, ${plan.dueSoonCount} due, ${plan.driftingCount} drifting"
-    } else {
-        "No active rhythms yet"
-    }
-
-    RhythmHairlineCard(
-        modifier = modifier.semantics(mergeDescendants = true) {
-            contentDescription = description
-        },
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+    val parts = listOf(
+        plan.driftingCount to c.drift,
+        plan.dueSoonCount to c.dueBar,
+        plan.freshCount to c.accent,
+    ).filter { it.first > 0 }
+    if (parts.isEmpty()) return
+    Row(
+        modifier = Modifier.fillMaxWidth().height(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            FreshnessRing(
-                ratio = ratio,
-                percent = percent,
-                hasRhythms = hasRhythms,
-                size = 76.dp,
-            )
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = "Today's freshness",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.ink2,
-                )
-                if (hasRhythms) {
-                    val noun = if (total == 1) "rhythm steady" else "rhythms steady"
-                    Text(
-                        text = buildAnnotatedString {
-                            withStyle(
-                                SpanStyle(
-                                    color = c.ink,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 19.sp,
-                                ),
-                            ) {
-                                append("$steady / $total")
-                            }
-                            withStyle(
-                                SpanStyle(
-                                    color = c.ink2,
-                                    fontWeight = FontWeight.Normal,
-                                    fontSize = 13.sp,
-                                ),
-                            ) {
-                                append("  $noun")
-                            }
-                        },
-                        style = MaterialTheme.typography.titleMedium.tabular(),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = "No rhythms yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = c.ink,
-                    )
-                }
-            }
-
-            MiniStatusBars(
-                freshCount = plan.freshCount,
-                dueSoonCount = plan.dueSoonCount,
-                driftingCount = plan.driftingCount,
+        parts.forEach { (count, color) ->
+            Box(
+                modifier = Modifier
+                    .weight(count.toFloat())
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(color),
             )
         }
     }
 }
 
+/** Says honestly whether the hidden items can wait, and always offers a way to see them. */
 @Composable
-private fun FreshnessRing(
-    ratio: Float,
-    percent: Int,
-    hasRhythms: Boolean,
-    size: Dp,
-) {
+private fun WaitingFooter(plan: TodayPlan, onShowAll: () -> Unit) {
     val c = RhythmDesign.colors
-    Box(
-        modifier = Modifier.size(size),
-        contentAlignment = Alignment.Center,
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val strokePx = 7.5.dp.toPx()
-            val inset = strokePx / 2f
-            val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
-            drawArc(
-                color = c.meterTrack,
-                startAngle = 0f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round),
-            )
-            if (hasRhythms && ratio > 0f) {
-                drawArc(
-                    color = c.accent,
-                    startAngle = -90f,
-                    sweepAngle = 360f * ratio,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = arcSize,
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
-                )
-            }
-        }
         Text(
-            text = if (hasRhythms) "$percent%" else "—",
-            style = MaterialTheme.typography.titleMedium.copy(
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 17.sp,
-            ).tabular(),
-            color = if (hasRhythms) c.ink else c.ink2,
-        )
-    }
-}
-
-/** Honest 3-bar visual indicator for fresh / due / drifting counts. */
-@Composable
-private fun MiniStatusBars(
-    freshCount: Int,
-    dueSoonCount: Int,
-    driftingCount: Int,
-) {
-    val c = RhythmDesign.colors
-    val maxCount = max(1, maxOf(freshCount, dueSoonCount, driftingCount))
-    val bars = listOf(
-        freshCount to c.accent,
-        dueSoonCount to c.dueBar,
-        driftingCount to c.drift,
-    )
-    Canvas(modifier = Modifier.size(width = 20.dp, height = 24.dp)) {
-        val barW = 4.dp.toPx()
-        val gap = (size.width - barW * 3f) / 2f
-        val minStub = 4.dp.toPx()
-        val radius = CornerRadius(barW / 2f, barW / 2f)
-        bars.forEachIndexed { idx, (count, tint) ->
-            val h = if (count <= 0) {
-                minStub
+            text = if (plan.waitingDueCount > 0) {
+                "${plan.waitingCount} more hidden, ${plan.waitingDueCount} due"
             } else {
-                (minStub + (size.height - minStub) * (count.toFloat() / maxCount)).coerceAtMost(size.height)
-            }
-            val color = if (count <= 0) c.meterTrack else tint
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(idx * (barW + gap), size.height - h),
-                size = Size(barW, h),
-                cornerRadius = radius,
-            )
+                "${plan.waitingCount} more can wait until tomorrow"
+            },
+            style = MaterialTheme.typography.bodySmall.tabular(),
+            color = if (plan.waitingDueCount > 0) c.dueText else c.ink2,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onShowAll, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("Show all", style = MaterialTheme.typography.labelLarge, color = c.accent)
         }
     }
 }
@@ -671,45 +475,33 @@ private fun MiniStatusBars(
 @Composable
 private fun TodayRowCard(
     item: TodayItem,
-    animationsOff: Boolean,
     onDone: (Mode) -> Unit,
     onSkip: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = RhythmDesign.colors
-    val scope = rememberCoroutineScope()
-    val doneAnim = remember(item.rhythm.id) { Animatable(0f) }
-    var isExiting by remember(item.rhythm.id) { mutableStateOf(false) }
-    var committed by remember(item.rhythm.id) { mutableStateOf(false) }
-
+    // Saved on the first tap; the list then animates the row away. Guards against double taps only.
+    var committed by remember(item.rhythm.id, item.recentLogDaysAgo) { mutableStateOf(false) }
     val triggerDone: (Mode) -> Unit = { mode ->
         if (!committed) {
             committed = true
-            if (animationsOff) {
-                onDone(mode)
-            } else {
-                scope.launch {
-                    doneAnim.animateTo(1f, animationSpec = tween(durationMillis = 220))
-                    isExiting = true
-                    delay(170)
-                    onDone(mode)
-                }
-            }
+            onDone(mode)
         }
     }
 
+    // The swipe state is saved with the list, so a row that returns (Undo, or tomorrow) comes back
+    // already swiped away. Settle it before listening, or it would skip itself again.
     val dismissState = rememberSwipeToDismissBoxState()
-    LaunchedEffect(dismissState.currentValue) {
-        if (dismissState.currentValue == SwipeToDismissBoxValue.EndToStart ||
-            dismissState.currentValue == SwipeToDismissBoxValue.StartToEnd
-        ) {
-            onSkip()
-        }
+    var listening by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        dismissState.snapTo(SwipeToDismissBoxValue.Settled)
+        listening = true
+    }
+    LaunchedEffect(dismissState.currentValue, listening) {
+        if (listening && dismissState.currentValue != SwipeToDismissBoxValue.Settled) onSkip()
     }
 
-    AnimatedVisibility(
-        visible = !isExiting,
-        exit = shrinkVertically(tween(170)) + fadeOut(tween(150)),
-    ) {
+    Box(modifier = modifier) {
         SwipeToDismissBox(
             state = dismissState,
             modifier = Modifier.clip(RoundedCornerShape(16.dp)),
@@ -760,7 +552,17 @@ private fun TodayRowCard(
                     )
 
                     Column(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics(mergeDescendants = true) {
+                                // Swiping is not available to TalkBack or switch users.
+                                customActions = listOf(
+                                    CustomAccessibilityAction("Skip until tomorrow") {
+                                        onSkip()
+                                        true
+                                    },
+                                )
+                            },
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
@@ -917,7 +719,7 @@ private fun SummaryInsightCard(
         total == 0 -> "Log anything once to start learning your natural pace."
         plan.driftingCount > 0 -> {
             val noun = if (plan.driftingCount == 1) "rhythm is" else "rhythms are"
-            "${plan.driftingCount} $noun past due. A Tiny step resets momentum."
+            "${plan.driftingCount} $noun past due. Start with the smallest one."
         }
         plan.dueSoonCount > 0 -> {
             val noun = if (plan.dueSoonCount == 1) "rhythm is" else "rhythms are"
@@ -1124,12 +926,14 @@ private fun EaseBackInSheet(
 @Composable
 private fun QuickLogSheet(
     items: List<TodayItem>,
+    today: Int,
     onDismiss: () -> Unit,
-    onLog: (Rhythm, Mode) -> Unit,
-    onCreateAndLogMemory: (String) -> Unit,
+    onLog: (Rhythm, Mode, day: Int) -> Unit,
+    onCreateAndLogMemory: (String, day: Int) -> Unit,
 ) {
     val c = RhythmDesign.colors
     var query by rememberSaveable { mutableStateOf("") }
+    var day by rememberSaveable { mutableIntStateOf(today) }
     val trimmed = query.trim()
     val filtered = remember(items, trimmed) {
         if (trimmed.isEmpty()) items.sortedBy { it.rhythm.name.lowercase() }
@@ -1151,12 +955,17 @@ private fun QuickLogSheet(
                 modifier = Modifier.padding(horizontal = 20.dp),
             )
             Text(
-                text = "Log off-schedule or start a memory log in one tap.",
+                text = "Log something you did today or earlier.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.ink2,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
-            Spacer(Modifier.height(10.dp))
+            PastDayChips(
+                today = today,
+                selected = day,
+                onSelect = { day = it },
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -1181,7 +990,7 @@ private fun QuickLogSheet(
 
             if (trimmed.isNotEmpty() && !exactMatch) {
                 RhythmHairlineCard(
-                    onClick = { onCreateAndLogMemory(trimmed) },
+                    onClick = { onCreateAndLogMemory(trimmed, day) },
                     containerColor = c.accentSoft,
                     borderColor = c.accent.copy(alpha = 0.28f),
                     cornerRadius = 12.dp,
@@ -1199,7 +1008,7 @@ private fun QuickLogSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Log \"$trimmed\" now",
+                                text = if (day == today) "Log \"$trimmed\" today" else "Log \"$trimmed\" on ${formatShortDate(day)}",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = c.tonalInk,
                             )
@@ -1257,14 +1066,14 @@ private fun QuickLogSheet(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (!item.rhythm.tiny.isNullOrBlank()) {
                                 RhythmTinyPill(
-                                    onClick = { onLog(item.rhythm, Mode.TINY) },
+                                    onClick = { onLog(item.rhythm, Mode.TINY, day) },
                                     label = "Tiny",
                                     contentDescription = "Tiny: ${item.rhythm.tiny} for ${item.rhythm.name}",
                                 )
                             }
                             RhythmCheckCircle(
                                 checked = item.freshness == Freshness.DONE,
-                                onClick = { onLog(item.rhythm, Mode.FULL) },
+                                onClick = { onLog(item.rhythm, Mode.FULL, day) },
                                 contentDescription = "Log ${item.rhythm.name} done",
                             )
                         }

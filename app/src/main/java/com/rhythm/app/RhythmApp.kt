@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 import java.time.LocalDate
 
 /**
@@ -34,6 +35,7 @@ class RhythmApp : Application() {
             db = database,
             settingsStore = settingsStore,
             onDataChanged = { onDataChanged() },
+            safetyFile = File(filesDir, "before-last-restore.json"),
             onScheduleChanged = { settings -> reminders.scheduleDaily(settings) },
         )
     }
@@ -52,7 +54,7 @@ class RhythmApp : Application() {
                     weekStart = resolveWeekStart(settings),
                     room = RoomSize.FULL,
                 )
-                if (plan.needCount == 0) {
+                if (plan.allActionableItems.none { it.freshness.isDueNow }) {
                     reminders.cancelReminderNotification()
                 }
             }
@@ -65,7 +67,7 @@ class RhythmApp : Application() {
         appScope.launch {
             val current = settingsStore.current()
             if (current.onboarded && current.reminderOn) {
-                reminders.scheduleDaily(current)
+                reminders.ensureScheduled(current)
             } else {
                 reminders.cancelDaily()
             }

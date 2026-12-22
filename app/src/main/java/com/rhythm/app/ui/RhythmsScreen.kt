@@ -3,6 +3,7 @@ package com.rhythm.app.ui
 import android.nfc.NfcAdapter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,12 +63,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rhythm.app.ui.components.CheckIcon
 import com.rhythm.app.ui.components.CloseIcon
 import com.rhythm.app.ui.components.MinusIcon
 import com.rhythm.app.ui.components.NfcTagIcon
+import com.rhythm.app.ui.components.PastDayPickerDialog
 import com.rhythm.app.ui.components.PlusIcon
 import com.rhythm.app.ui.components.RhythmHairlineCard
 import com.rhythm.app.ui.components.RhythmIconTile
@@ -74,6 +78,8 @@ import com.rhythm.app.ui.components.RhythmStrip
 import com.rhythm.app.ui.components.SearchIcon
 import com.rhythm.app.ui.components.formatLogDate
 import com.rhythm.app.ui.components.formatShortDate
+import com.rhythm.app.ui.components.resolveRhythmIcon
+import com.rhythm.app.ui.components.rhythmIcons
 import com.rhythm.app.ui.theme.RhythmDesign
 import com.rhythm.app.ui.theme.tabular
 import com.rhythm.core.Freshness
@@ -89,6 +95,7 @@ private enum class RhythmFilter(val label: String) {
     SCHEDULED("Scheduled"),
     MEMORY("Memory"),
     PAUSED("Paused"),
+    ARCHIVED("Archived"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,16 +104,19 @@ fun RhythmsScreen(
     scheduledItems: List<TodayItem>,
     memoryItems: List<TodayItem>,
     pausedItems: List<TodayItem>,
+    archived: List<ArchivedRhythm>,
     logs: List<Log>,
     today: Int,
     writingTagFor: Rhythm?,
     nfcWriteStatus: NfcWriteStatus,
-    onAddRhythm: (name: String, kind: Kind, everyDays: Int?, perWeek: Int?, tiny: String?) -> Unit,
+    onAddRhythm: (RhythmDraft) -> Unit,
     onUpdateRhythm: (Rhythm) -> Unit,
     onPauseRhythm: (Rhythm, untilDay: Int?) -> Unit,
-    onArchiveRhythm: (Rhythm) -> Unit,
+    onSetArchived: (Rhythm, Boolean) -> Unit,
     onDeleteRhythm: (Rhythm) -> Unit,
     onDeleteLog: (Log) -> Unit,
+    onAddPastLog: (Rhythm, day: Int) -> Unit,
+    onSetNote: (Log, String) -> Unit,
     onStartNfcWrite: (Rhythm) -> Unit,
     onCancelNfcWrite: () -> Unit,
     onClearTagBadge: (Rhythm) -> Unit,
@@ -116,6 +126,7 @@ fun RhythmsScreen(
     val c = RhythmDesign.colors
     val context = LocalContext.current
     var editingRhythmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingArchived by remember { mutableStateOf<Rhythm?>(null) }
     var showCreateSheet by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var activeFilter by rememberSaveable { mutableStateOf(RhythmFilter.ALL) }
@@ -145,6 +156,15 @@ fun RhythmsScreen(
             emptyList()
         } else {
             pausedItems.filter { matchesQuery(it.rhythm, normalizedQuery) }
+        }
+    }
+
+    // Archived rhythms stay out of "All", but a search or their own filter finds them.
+    val filteredArchived = remember(archived, normalizedQuery, activeFilter) {
+        if (activeFilter == RhythmFilter.ARCHIVED || (activeFilter == RhythmFilter.ALL && normalizedQuery.isNotEmpty())) {
+            archived.filter { matchesQuery(it.rhythm, normalizedQuery) }
+        } else {
+            emptyList()
         }
     }
 
@@ -256,6 +276,7 @@ fun RhythmsScreen(
                 RhythmFilter.SCHEDULED to scheduledItems.size,
                 RhythmFilter.MEMORY to memoryItems.size,
                 RhythmFilter.PAUSED to pausedItems.size,
+                RhythmFilter.ARCHIVED to archived.size,
             )
             items(filters, key = { it.first.name }) { (filter, count) ->
                 FilterPill(
@@ -271,9 +292,10 @@ fun RhythmsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            val hasAnyRhythm = totalCount > 0
+            val hasAnyRhythm = totalCount > 0 || archived.isNotEmpty()
             val hasVisibleMatch =
-                filteredScheduled.isNotEmpty() || filteredMemory.isNotEmpty() || filteredPaused.isNotEmpty()
+                filteredScheduled.isNotEmpty() || filteredMemory.isNotEmpty() ||
+                    filteredPaused.isNotEmpty() || filteredArchived.isNotEmpty()
 
             if (!hasAnyRhythm) {
                 item(key = "empty_all") {
@@ -361,6 +383,19 @@ fun RhythmsScreen(
                     )
                 }
             }
+
+            if (filteredArchived.isNotEmpty()) {
+                item(key = "hdr_archived") {
+                    SectionLabel("Archived", count = filteredArchived.size, topPadding = 8.dp)
+                }
+                items(filteredArchived, key = { it.rhythm.id }) { entry ->
+                    ArchivedRow(
+                        entry = entry,
+                        onRestore = { onSetArchived(entry.rhythm, false) },
+                        onDelete = { deletingArchived = entry.rhythm },
+                    )
+                }
+            }
         }
     }
 
@@ -370,14 +405,16 @@ fun RhythmsScreen(
             recentLogs = emptyList(),
             today = today,
             onDismiss = { showCreateSheet = false },
-            onSave = { name, kind, everyDays, perWeek, tiny ->
-                onAddRhythm(name, kind, everyDays, perWeek, tiny)
+            onSave = { draft ->
+                onAddRhythm(draft)
                 showCreateSheet = false
             },
             onPause = { },
             onArchive = { },
             onDelete = { },
             onDeleteLog = { },
+            onAddPastLog = { },
+            onSetNote = { _, _ -> },
             onWriteNfc = { },
             onClearTag = { },
         )
@@ -385,23 +422,17 @@ fun RhythmsScreen(
 
     editingRhythm?.let { target ->
         val rLogs = remember(logs, target.id) {
-            logs.filter { it.rhythmId == target.id }.sortedByDescending { it.at }.take(12)
+            logs.filter { it.rhythmId == target.id }
+                .sortedWith(compareByDescending<Log> { it.day }.thenByDescending { it.at })
+                .take(12)
         }
         RhythmEditSheet(
             initial = target,
             recentLogs = rLogs,
             today = today,
             onDismiss = { editingRhythmId = null },
-            onSave = { name, kind, everyDays, perWeek, tiny ->
-                onUpdateRhythm(
-                    target.copy(
-                        name = name,
-                        kind = kind,
-                        everyDays = if (kind == Kind.EVERY_N_DAYS) (everyDays ?: 7).coerceAtLeast(2) else null,
-                        perWeek = if (kind == Kind.PER_WEEK) (perWeek ?: 3).coerceIn(1, 7) else null,
-                        tiny = tiny?.trim()?.takeIf { it.isNotEmpty() },
-                    ),
-                )
+            onSave = { draft ->
+                onUpdateRhythm(draft.applyTo(target))
                 editingRhythmId = null
             },
             onPause = { untilDay ->
@@ -409,7 +440,7 @@ fun RhythmsScreen(
                 editingRhythmId = null
             },
             onArchive = {
-                onArchiveRhythm(target)
+                onSetArchived(target, true)
                 editingRhythmId = null
             },
             onDelete = {
@@ -417,6 +448,8 @@ fun RhythmsScreen(
                 editingRhythmId = null
             },
             onDeleteLog = onDeleteLog,
+            onAddPastLog = { day -> onAddPastLog(target, day) },
+            onSetNote = onSetNote,
             onWriteNfc = {
                 val adapter = NfcAdapter.getDefaultAdapter(context)
                 if (adapter == null) {
@@ -429,6 +462,18 @@ fun RhythmsScreen(
             },
             onClearTag = {
                 onClearTagBadge(target)
+            },
+        )
+    }
+
+    deletingArchived?.let { rhythm ->
+        DeleteRhythmDialog(
+            name = rhythm.name,
+            text = "This removes the rhythm and all of its log history. It can't be undone.",
+            onDismiss = { deletingArchived = null },
+            onConfirm = {
+                deletingArchived = null
+                onDeleteRhythm(rhythm)
             },
         )
     }
@@ -674,11 +719,13 @@ private fun RhythmEditSheet(
     recentLogs: List<Log>,
     today: Int,
     onDismiss: () -> Unit,
-    onSave: (name: String, kind: Kind, everyDays: Int?, perWeek: Int?, tiny: String?) -> Unit,
+    onSave: (RhythmDraft) -> Unit,
     onPause: (untilDay: Int?) -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit,
     onDeleteLog: (Log) -> Unit,
+    onAddPastLog: (day: Int) -> Unit,
+    onSetNote: (Log, String) -> Unit,
     onWriteNfc: () -> Unit,
     onClearTag: () -> Unit,
 ) {
@@ -688,6 +735,10 @@ private fun RhythmEditSheet(
     var everyDays by rememberSaveable(initial?.id) { mutableIntStateOf((initial?.everyDays ?: 7).coerceAtLeast(2)) }
     var perWeek by rememberSaveable(initial?.id) { mutableIntStateOf((initial?.perWeek ?: 3).coerceIn(1, 7)) }
     var tiny by rememberSaveable(initial?.id) { mutableStateOf(initial?.tiny ?: "") }
+    var icon by rememberSaveable(initial?.id) { mutableStateOf(initial?.icon ?: "") }
+    var showIcons by rememberSaveable { mutableStateOf(false) }
+    var showPastDayPicker by rememberSaveable { mutableStateOf(false) }
+    var notingLog by remember { mutableStateOf<Log?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -727,7 +778,7 @@ private fun RhythmEditSheet(
                 RhythmIconTile(
                     name = name.ifBlank { initial?.name ?: "Rhythm" },
                     kind = kind,
-                    iconHint = initial?.icon,
+                    iconHint = icon,
                     size = 42.dp,
                     cornerRadius = 12.dp,
                 )
@@ -735,7 +786,14 @@ private fun RhythmEditSheet(
                     text = if (initial == null) "New rhythm" else "Edit rhythm",
                     style = MaterialTheme.typography.titleLarge,
                     color = c.ink,
+                    modifier = Modifier.weight(1f),
                 )
+                TextButton(onClick = { showIcons = !showIcons }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(if (showIcons) "Hide icons" else "Change icon", color = c.accent)
+                }
+            }
+            if (showIcons) {
+                IconPicker(selected = icon, name = name, kind = kind, onSelect = { icon = it })
             }
 
             // Main form card
@@ -773,13 +831,7 @@ private fun RhythmEditSheet(
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider(color = c.borderSubtle)
                     Spacer(Modifier.height(12.dp))
-                    StepperRow(
-                        label = "Repeat interval",
-                        valueText = "Every $everyDays days",
-                        onDecrement = { if (everyDays > 2) everyDays -= 1 },
-                        onIncrement = { if (everyDays < 365) everyDays += 1 },
-                        decrementEnabled = everyDays > 2,
-                    )
+                    IntervalEditor(everyDays = everyDays, onChange = { everyDays = it })
                 } else if (kind == Kind.PER_WEEK) {
                     Spacer(Modifier.height(14.dp))
                     HorizontalDivider(color = c.borderSubtle)
@@ -813,13 +865,7 @@ private fun RhythmEditSheet(
                 onClick = {
                     val trimmed = name.trim()
                     if (trimmed.isNotEmpty()) {
-                        onSave(
-                            trimmed,
-                            kind,
-                            if (kind == Kind.EVERY_N_DAYS) everyDays.coerceAtLeast(2) else null,
-                            if (kind == Kind.PER_WEEK) perWeek.coerceIn(1, 7) else null,
-                            tiny.trim().takeIf { it.isNotEmpty() },
-                        )
+                        onSave(RhythmDraft(trimmed, kind, everyDays, perWeek, tiny, icon))
                     }
                 },
                 enabled = name.trim().isNotEmpty(),
@@ -932,8 +978,17 @@ private fun RhythmEditSheet(
                     borderColor = c.border,
                     contentPadding = PaddingValues(16.dp),
                 ) {
-                    Text("Recent logs", style = MaterialTheme.typography.titleSmall, color = c.ink2)
-                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Recent logs",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = c.ink2,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { showPastDayPicker = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("Add past log", color = c.accent)
+                        }
+                    }
                     if (recentLogs.isEmpty()) {
                         Text(
                             "No logs recorded yet.",
@@ -956,12 +1011,22 @@ private fun RhythmEditSheet(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "${formatLogDate(log.day, today)} · $modeLabel · $sourceLabel",
-                                    style = MaterialTheme.typography.bodyMedium.tabular(),
-                                    color = c.ink,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${formatLogDate(log.day, today)} · $modeLabel · $sourceLabel",
+                                        style = MaterialTheme.typography.bodyMedium.tabular(),
+                                        color = c.ink,
+                                    )
+                                    log.note?.let {
+                                        Text(it, style = MaterialTheme.typography.bodySmall, color = c.ink2)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { notingLog = log },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Note", color = c.accent)
+                                }
                                 TextButton(
                                     onClick = { onDeleteLog(log) },
                                     modifier = Modifier.heightIn(min = 48.dp),
@@ -1009,41 +1074,215 @@ private fun RhythmEditSheet(
         }
     }
 
+    if (showPastDayPicker) {
+        PastDayPickerDialog(
+            today = today,
+            initial = today - 1,
+            onDismiss = { showPastDayPicker = false },
+            onPick = {
+                showPastDayPicker = false
+                onAddPastLog(it)
+            },
+        )
+    }
+
+    notingLog?.let { log ->
+        NoteDialog(
+            initial = log.note.orEmpty(),
+            onDismiss = { notingLog = null },
+            onSave = {
+                notingLog = null
+                onSetNote(log, it)
+            },
+        )
+    }
+
     if (showDeleteConfirm && initial != null) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            shape = RoundedCornerShape(18.dp),
-            containerColor = c.surfaceCard,
-            tonalElevation = 0.dp,
-            title = { Text("Delete ${initial.name}?", color = c.ink) },
-            text = {
-                Text(
-                    "This removes the rhythm and all of its log history. Archive keeps history if you just want it hidden.",
-                    color = c.ink2,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        onDelete()
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Delete", color = c.driftText, style = MaterialTheme.typography.labelLarge)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDeleteConfirm = false },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Cancel", color = c.ink2, style = MaterialTheme.typography.labelLarge)
-                }
+        DeleteRhythmDialog(
+            name = initial.name,
+            text = "This removes the rhythm and all of its log history. Archive keeps history if you just want it hidden.",
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
             },
         )
     }
 }
+
+@Composable
+private fun DeleteRhythmDialog(
+    name: String,
+    text: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val c = RhythmDesign.colors
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+        containerColor = c.surfaceCard,
+        tonalElevation = 0.dp,
+        title = { Text("Delete $name?", color = c.ink) },
+        text = { Text(text, color = c.ink2) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Delete", color = c.driftText, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Cancel", color = c.ink2, style = MaterialTheme.typography.labelLarge)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NoteDialog(initial: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val c = RhythmDesign.colors
+    var text by rememberSaveable { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+        containerColor = c.surfaceCard,
+        tonalElevation = 0.dp,
+        title = { Text("Note", color = c.ink) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text("e.g. used the new filter", color = c.ink2) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(text) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Save", color = c.accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Cancel", color = c.ink2)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ArchivedRow(entry: ArchivedRhythm, onRestore: () -> Unit, onDelete: () -> Unit) {
+    val c = RhythmDesign.colors
+    RhythmHairlineCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.rhythm.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (entry.logCount == 1) "1 log kept" else "${entry.logCount} logs kept",
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = c.ink2,
+                )
+            }
+            TextButton(onClick = onRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Restore", color = c.accent)
+            }
+            TextButton(onClick = onDelete, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Delete", color = c.driftText)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IconPicker(selected: String, name: String, kind: Kind, onSelect: (String) -> Unit) {
+    val c = RhythmDesign.colors
+    // Stored ids can be starter-pack aliases, so compare what is actually shown.
+    val picked = if (selected.isEmpty()) null else resolveRhythmIcon(name, kind, selected).id
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FilterPill(label = "Auto", selected = picked == null, onClick = { onSelect("") })
+        rhythmIcons.forEach { option ->
+            val isSelected = picked == option.id
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(2.dp, if (isSelected) c.accent else Color.Transparent, RoundedCornerShape(12.dp))
+                    .clickable(role = Role.RadioButton) { onSelect(option.id) }
+                    .semantics {
+                        contentDescription = option.label
+                        this.selected = isSelected
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                RhythmIconTile(name = "", kind = kind, iconHint = option.id, size = 40.dp, cornerRadius = 10.dp)
+            }
+        }
+    }
+}
+
+private val intervalPresets = listOf(
+    3 to "3 days", 7 to "Week", 14 to "2 weeks", 30 to "Month",
+    90 to "3 months", 180 to "6 months", 365 to "Year",
+)
+
+/** Presets for common intervals, a field for any number, and −/+ for fine tuning. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IntervalEditor(everyDays: Int, onChange: (Int) -> Unit) {
+    val c = RhythmDesign.colors
+    // Holds what is being typed, which may briefly be empty or out of range.
+    var typed by remember { mutableStateOf(everyDays.toString()) }
+    val set: (Int) -> Unit = {
+        typed = it.toString()
+        onChange(it)
+    }
+    Text("Repeat interval", style = MaterialTheme.typography.titleSmall, color = c.ink2)
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = typed,
+            onValueChange = { raw ->
+                typed = raw.filter { it.isDigit() }.take(3)
+                typed.toIntOrNull()?.takeIf { it >= MIN_INTERVAL }?.let(onChange)
+            },
+            label = { Text("Every (days)") },
+            isError = (typed.toIntOrNull() ?: 0) < MIN_INTERVAL,
+            supportingText = if ((typed.toIntOrNull() ?: 0) < MIN_INTERVAL) {
+                { Text("At least 2. For daily, use 7× per week.") }
+            } else {
+                null
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.weight(1f),
+        )
+        StepButtons(
+            onDecrement = { set((everyDays - 1).coerceAtLeast(MIN_INTERVAL)) },
+            onIncrement = { set((everyDays + 1).coerceAtMost(999)) },
+            decrementEnabled = everyDays > MIN_INTERVAL,
+        )
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        intervalPresets.forEach { (days, label) ->
+            FilterPill(label = label, selected = everyDays == days, onClick = { set(days) })
+        }
+    }
+}
+
+private const val MIN_INTERVAL = 2
 
 @Composable
 private fun PauseOptionPill(
@@ -1087,33 +1326,39 @@ private fun StepperRow(
             Text(label, style = MaterialTheme.typography.titleSmall, color = c.ink2)
             Text(valueText, style = MaterialTheme.typography.titleMedium.tabular(), color = c.ink)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Surface(
-                onClick = onDecrement,
-                enabled = decrementEnabled,
-                shape = CircleShape,
-                color = c.surfaceInset,
-                border = BorderStroke(1.dp, c.border),
-                modifier = Modifier
-                    .size(48.dp)
-                    .semantics { contentDescription = "Decrease" },
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    MinusIcon(tint = if (decrementEnabled) c.ink else c.ink2.copy(alpha = 0.4f), size = 20.dp)
-                }
+        StepButtons(onDecrement, onIncrement, decrementEnabled)
+    }
+}
+
+@Composable
+private fun StepButtons(onDecrement: () -> Unit, onIncrement: () -> Unit, decrementEnabled: Boolean) {
+    val c = RhythmDesign.colors
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(
+            onClick = onDecrement,
+            enabled = decrementEnabled,
+            shape = CircleShape,
+            color = c.surfaceInset,
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier
+                .size(48.dp)
+                .semantics { contentDescription = "Decrease" },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                MinusIcon(tint = if (decrementEnabled) c.ink else c.ink2.copy(alpha = 0.4f), size = 20.dp)
             }
-            Surface(
-                onClick = onIncrement,
-                shape = CircleShape,
-                color = c.accentSoft,
-                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.25f)),
-                modifier = Modifier
-                    .size(48.dp)
-                    .semantics { contentDescription = "Increase" },
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    PlusIcon(tint = c.tonalInk, size = 20.dp)
-                }
+        }
+        Surface(
+            onClick = onIncrement,
+            shape = CircleShape,
+            color = c.accentSoft,
+            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.25f)),
+            modifier = Modifier
+                .size(48.dp)
+                .semantics { contentDescription = "Increase" },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                PlusIcon(tint = c.tonalInk, size = 20.dp)
             }
         }
     }

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -37,15 +38,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.rhythm.app.data.AppTheme
 import com.rhythm.app.ui.AppTab
 import com.rhythm.app.ui.OnboardingScreen
+import com.rhythm.app.ui.RhythmDraft
 import com.rhythm.app.ui.RhythmViewModel
 import com.rhythm.app.ui.RhythmsScreen
 import com.rhythm.app.ui.SettingsScreen
@@ -57,9 +62,12 @@ import com.rhythm.app.ui.components.RhythmNavIcon
 import com.rhythm.app.ui.components.SettingsNavIcon
 import com.rhythm.app.ui.theme.RhythmDesign
 import com.rhythm.app.ui.theme.RhythmTheme
+import com.rhythm.core.Kind
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.time.Duration
+import java.time.LocalDateTime
 
 class MainActivity : ComponentActivity() {
 
@@ -94,10 +102,28 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        if (savedInstanceState == null) handleQuickLogIntent(intent)
+
+        // Keep "today" right while the app stays open across midnight.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    viewModel.refreshDay()
+                    val now = LocalDateTime.now()
+                    val midnight = now.toLocalDate().plusDays(1).atStartOfDay()
+                    delay(Duration.between(now, midnight).toMillis() + 500L)
+                }
+            }
+        }
+
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
             val writingTagFor by viewModel.writingTagFor.collectAsStateWithLifecycle()
+            val pendingRestore by viewModel.pendingRestore.collectAsStateWithLifecycle()
+            val hasSafetyCopy by viewModel.hasSafetyCopy.collectAsStateWithLifecycle()
+            val quickLogRequested by viewModel.quickLogRequested.collectAsStateWithLifecycle()
+            val tabStates = rememberSaveableStateHolder()
             val nfcWriteStatus by viewModel.nfcWriteStatus.collectAsStateWithLifecycle()
 
             val systemDark = isSystemInDarkTheme()
@@ -136,12 +162,13 @@ class MainActivity : ComponentActivity() {
                         onSelectTab = viewModel::selectTab,
                         viewModel = viewModel,
                         content = {
+                            BackHandler(enabled = selectedTab != AppTab.TODAY) { viewModel.selectTab(AppTab.TODAY) }
                             Crossfade(
                                 targetState = selectedTab,
                                 animationSpec = tween(durationMillis = if (state.settings.reduceMotion) 0 else 150),
                                 label = "tabCrossfade",
                             ) { tab ->
-                                when (tab) {
+                                tabStates.SaveableStateProvider(tab.name) { when (tab) {
                                     AppTab.TODAY -> TodayScreen(
                                         plan = state.todayPlan,
                                         topOffer = state.topOffer,
@@ -153,32 +180,32 @@ class MainActivity : ComponentActivity() {
                                         onAcceptOffer = viewModel::acceptOffer,
                                         onHideOffer = viewModel::hideOffer,
                                         onSnoozeDrifting = viewModel::snoozeDrifting,
-                                        onAddAndLogMemory = { name ->
+                                        onQuickLog = viewModel::quickLog,
+                                        onAddAndLogMemory = { name, day ->
                                             viewModel.addRhythm(
-                                                name = name,
-                                                kind = com.rhythm.core.Kind.JUST_LOG,
-                                                everyDays = null,
-                                                perWeek = null,
-                                                tiny = null,
-                                                logToday = true,
+                                                RhythmDraft(name, Kind.JUST_LOG, null, null, null, icon = ""),
+                                                logDay = day,
                                             )
                                         },
+                                        quickLogRequested = quickLogRequested,
+                                        onQuickLogClosed = viewModel::onQuickLogClosed,
                                     )
 
                                     AppTab.RHYTHMS -> RhythmsScreen(
                                         scheduledItems = state.scheduledItems,
                                         memoryItems = state.memoryItems,
                                         pausedItems = state.pausedItems,
+                                        archived = state.archived,
                                         logs = state.logs,
                                         today = state.today,
                                         writingTagFor = writingTagFor,
                                         nfcWriteStatus = nfcWriteStatus,
-                                        onAddRhythm = { name, kind, everyDays, perWeek, tiny ->
-                                            viewModel.addRhythm(name, kind, everyDays, perWeek, tiny, logToday = false)
-                                        },
+                                        onAddRhythm = { draft -> viewModel.addRhythm(draft) },
                                         onUpdateRhythm = viewModel::updateRhythm,
                                         onPauseRhythm = viewModel::pauseRhythm,
-                                        onArchiveRhythm = viewModel::archiveRhythm,
+                                        onSetArchived = viewModel::setArchived,
+                                        onAddPastLog = viewModel::addPastLog,
+                                        onSetNote = viewModel::setNote,
                                         onDeleteRhythm = viewModel::deleteRhythm,
                                         onDeleteLog = viewModel::deleteLog,
                                         onStartNfcWrite = viewModel::startNfcWrite,
@@ -195,12 +222,18 @@ class MainActivity : ComponentActivity() {
                                         onUpdateDefaultRoom = viewModel::updateDefaultRoom,
                                         onUpdateTheme = viewModel::updateTheme,
                                         onUpdateReduceMotion = viewModel::updateReduceMotion,
+                                        onUpdateWeekStart = viewModel::updateWeekStart,
                                         onExportJson = viewModel::exportBackupJson,
-                                        onImportJson = viewModel::importBackupJson,
+                                        onImportJson = viewModel::previewRestore,
+                                        pendingRestore = pendingRestore,
+                                        onConfirmRestore = viewModel::confirmRestore,
+                                        onCancelRestore = viewModel::cancelRestore,
+                                        hasSafetyCopy = hasSafetyCopy,
+                                        onUndoRestore = viewModel::previewSafetyCopy,
                                         onImportStarterPack = viewModel::importStarterPack,
                                         onShowMessage = viewModel::showMessage,
                                     )
-                                }
+                                } }
                             }
                         },
                     )
@@ -225,6 +258,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleQuickLogIntent(intent)
         if (viewModel.writingTagFor.value != null) {
             val tag: Tag? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag::class.java)
@@ -236,6 +270,14 @@ class MainActivity : ComponentActivity() {
                 viewModel.onNfcTagScanned(tag)
             }
         }
+    }
+
+    private fun handleQuickLogIntent(intent: Intent?) {
+        if (intent?.action == ACTION_QUICK_LOG) viewModel.requestQuickLog()
+    }
+
+    companion object {
+        const val ACTION_QUICK_LOG = "com.rhythm.app.action.QUICK_LOG"
     }
 
     private fun syncNfcForegroundDispatch(active: Boolean) {
@@ -270,23 +312,16 @@ private fun MainScaffold(
     val c = RhythmDesign.colors
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // 4-second non-blocking Undo snackbar matching the product plan
+    // collectLatest: a newer message replaces the current one at once, together with its Undo.
     LaunchedEffect(viewModel) {
-        viewModel.snackbarEvents.collect { event ->
-            snackbarHostState.currentSnackbarData?.dismiss()
-            val dismissJob = launch {
-                delay(4_000L)
-                snackbarHostState.currentSnackbarData?.dismiss()
-            }
+        viewModel.snackbarEvents.collectLatest { event ->
             val result = snackbarHostState.showSnackbar(
                 message = event.message,
-                actionLabel = if (event.showUndo) "Undo" else null,
-                duration = SnackbarDuration.Indefinite,
+                actionLabel = if (event.undo != null) "Undo" else null,
+                // Non-indefinite durations also respect the system "time to take action" setting.
+                duration = if (event.undo != null) SnackbarDuration.Long else SnackbarDuration.Short,
             )
-            dismissJob.cancel()
-            if (result == SnackbarResult.ActionPerformed && event.showUndo) {
-                viewModel.undoLast()
-            }
+            if (result == SnackbarResult.ActionPerformed) viewModel.undo(event)
         }
     }
 

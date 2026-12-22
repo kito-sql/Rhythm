@@ -1,24 +1,25 @@
 package com.rhythm.app.ui.components
 
 import android.content.Context
+import android.text.format.DateFormat
 import android.provider.Settings as AndroidSettings
 import com.rhythm.core.Kind
 import com.rhythm.core.RoomSize
 import com.rhythm.core.SeedChoice
 import com.rhythm.core.StarterItem
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private val headerDateFormatter = DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.getDefault())
-private val shortDateFormatter = DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())
-private val yearDateFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault())
-
-fun formatHeaderDate(epochDay: Int): String =
-    LocalDate.ofEpochDay(epochDay.toLong()).format(headerDateFormatter)
+// Built per call so a language change while the app is running takes effect.
+private fun LocalDate.formatLocalized(skeleton: String): String {
+    val locale = Locale.getDefault()
+    return format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, skeleton), locale))
+}
 
 fun formatShortDate(epochDay: Int): String =
-    LocalDate.ofEpochDay(epochDay.toLong()).format(shortDateFormatter)
+    LocalDate.ofEpochDay(epochDay.toLong()).formatLocalized("dMMM")
 
 fun formatLogDate(epochDay: Int, today: Int): String {
     val diff = today - epochDay
@@ -29,15 +30,17 @@ fun formatLogDate(epochDay: Int, today: Int): String {
         else -> {
             val d = LocalDate.ofEpochDay(epochDay.toLong())
             val curYear = LocalDate.ofEpochDay(today.toLong()).year
-            if (d.year == curYear) d.format(shortDateFormatter) else d.format(yearDateFormatter)
+            d.formatLocalized(if (d.year == curYear) "dMMM" else "dMMMy")
         }
     }
 }
 
-fun formatMinutesAsClock(minuteOfDay: Int): String {
-    val h = (minuteOfDay / 60).coerceIn(0, 23)
-    val m = (minuteOfDay % 60).coerceIn(0, 59)
-    return String.format(Locale.getDefault(), "%02d:%02d", h, m)
+/** Follows the phone's 12/24-hour setting. */
+fun formatMinutesAsClock(context: Context, minuteOfDay: Int): String {
+    val locale = Locale.getDefault()
+    val skeleton = if (DateFormat.is24HourFormat(context)) "Hm" else "hm"
+    return LocalTime.of((minuteOfDay / 60).coerceIn(0, 23), (minuteOfDay % 60).coerceIn(0, 59))
+        .format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, skeleton), locale))
 }
 
 fun formatStarterCadence(item: StarterItem): String = when (item.kind) {

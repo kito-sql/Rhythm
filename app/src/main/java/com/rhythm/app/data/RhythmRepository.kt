@@ -9,6 +9,7 @@ import com.rhythm.core.StarterItem
 import com.rhythm.core.seedDayFor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.io.File
 import java.util.UUID
 
 class RhythmRepository(
@@ -16,6 +17,8 @@ class RhythmRepository(
     private val settingsStore: SettingsStore,
     private val onDataChanged: () -> Unit = {},
     private val onScheduleChanged: (Settings) -> Unit = {},
+    /** Where the current data is saved just before a restore replaces it. */
+    private val safetyFile: File? = null,
 ) {
     private val dao: RhythmDao get() = db.dao()
 
@@ -87,6 +90,24 @@ class RhythmRepository(
         onDataChanged()
     }
 
+    /** Puts back a log removed by mistake, unchanged. */
+    suspend fun restoreLog(log: Log) {
+        dao.insertLog(log.toEntity())
+        onDataChanged()
+    }
+
+    suspend fun setNote(logId: String, note: String?) {
+        dao.updateNote(logId, note?.trim()?.takeIf { it.isNotEmpty() })
+        onDataChanged()
+    }
+
+    suspend fun isLoggedOn(rhythmId: String, day: Int): Boolean = dao.countLogsOn(rhythmId, day) > 0
+
+    suspend fun setArchived(rhythmId: String, archived: Boolean) {
+        dao.updateArchived(rhythmId, archived)
+        onDataChanged()
+    }
+
     suspend fun undoLog(logId: String) {
         deleteLog(logId)
     }
@@ -101,8 +122,22 @@ class RhythmRepository(
         onDataChanged()
     }
 
-    suspend fun pauseUntil(rhythmId: String, untilDay: Int?) {
-        dao.updatePausedUntil(rhythmId, untilDay)
+    /** Pauses from [today] through [untilDay] inclusive. */
+    suspend fun pause(rhythmId: String, today: Int, untilDay: Int) {
+        dao.pauseMany(listOf(rhythmId), today, untilDay)
+        onDataChanged()
+    }
+
+    /** Ends a pause so [today] is active again, still crediting the days already paused. */
+    suspend fun resume(rhythmId: String, today: Int) {
+        val from = dao.getRhythm(rhythmId)?.pausedFrom?.takeIf { it < today }
+        dao.updatePause(rhythmId, from, if (from == null) null else today - 1)
+        onDataChanged()
+    }
+
+    /** Undo for [pause], [resume], and [snoozeDrifting]. */
+    suspend fun restorePause(rhythms: List<Rhythm>) {
+        rhythms.forEach { dao.updatePause(it.id, it.pausedFrom, it.pausedUntil) }
         onDataChanged()
     }
 
@@ -123,15 +158,17 @@ class RhythmRepository(
     }
 
     /** Snoozes a learned-rhythm offer for 30 days (inclusive of today + 30). */
-    suspend fun hideOffer(rhythmId: String, today: Int) {
-        dao.updateSuggestHiddenUntil(rhythmId, today + 30)
+    suspend fun hideOffer(rhythmId: String, today: Int) = setOfferHiddenUntil(rhythmId, today + 30)
+
+    suspend fun setOfferHiddenUntil(rhythmId: String, day: Int?) {
+        dao.updateSuggestHiddenUntil(rhythmId, day)
         onDataChanged()
     }
 
     /** Pauses the given drifting rhythms through [untilDay] inclusive. */
-    suspend fun snoozeDrifting(rhythmIds: List<String>, untilDay: Int) {
+    suspend fun snoozeDrifting(rhythmIds: List<String>, today: Int, untilDay: Int) {
         if (rhythmIds.isEmpty()) return
-        dao.snoozeMany(rhythmIds, untilDay)
+        dao.pauseMany(rhythmIds, today, untilDay)
         onDataChanged()
     }
 
@@ -140,19 +177,7 @@ class RhythmRepository(
         today: Int,
     ): List<Rhythm> {
         if (items.isEmpty()) return emptyList()
-        val created = items.map { (starter, choice) ->
-            Rhythm(
-                id = UUID.randomUUID().toString(),
-                name = starter.name,
-                icon = starter.icon,
-                kind = starter.kind,
-                everyDays = starter.everyDays,
-                perWeek = starter.perWeek,
-                tiny = starter.tiny,
-                seedDay = seedDayFor(choice, today),
-                createdDay = today,
-            )
-        }
+        val created = items.toRhythms(today)
         dao.upsertRhythms(created.map { it.toEntity() })
         onDataChanged()
         return created
@@ -165,20 +190,7 @@ class RhythmRepository(
         today: Int,
     ) {
         if (items.isNotEmpty()) {
-            val created = items.map { (starter, choice) ->
-                Rhythm(
-                    id = UUID.randomUUID().toString(),
-                    name = starter.name,
-                    icon = starter.icon,
-                    kind = starter.kind,
-                    everyDays = starter.everyDays,
-                    perWeek = starter.perWeek,
-                    tiny = starter.tiny,
-                    seedDay = seedDayFor(choice, today),
-                    createdDay = today,
-                )
-            }
-            dao.upsertRhythms(created.map { it.toEntity() })
+            dao.upsertRhythms(items.toRhythms(today).map { it.toEntity() })
         }
         val updatedSettings = settingsStore.update { current ->
             current.copy(
@@ -204,12 +216,23 @@ class RhythmRepository(
     suspend fun importJson(json: String): Result<Int> {
         val decoded = Backup.decode(json)
         val payload = decoded.getOrElse { return Result.failure(it) }
+        // A restore replaces everything, so keep a copy of what is here now. No copy, no restore.
+        safetyFile?.let { target ->
+            val current = exportJson()
+            runCatching {
+                val temp = File(target.path + ".tmp")
+                temp.writeText(current)
+                check(temp.renameTo(target) || (target.delete() && temp.renameTo(target)))
+            }.onFailure {
+                return Result.failure(IllegalStateException("Couldn't save a safety copy first.", it))
+            }
+        }
         dao.replaceAll(
             rhythms = payload.rhythms.map { it.toEntity() },
             logs = payload.logs.map { it.toEntity() },
         )
         val effectiveSettings = if (payload.settings != null) {
-            settingsStore.replace(payload.settings)
+            settingsStore.replace(payload.settings.copy(onboarded = true))
         } else {
             settingsStore.current()
         }
@@ -218,4 +241,26 @@ class RhythmRepository(
         onDataChanged()
         return Result.success(payload.rhythms.size)
     }
+
+    /** Settings such as week start change what the widget shows. */
+    fun notifySettingsChanged() = onDataChanged()
+
+    fun hasSafetyCopy(): Boolean = safetyFile?.exists() == true
+
+    fun readSafetyCopy(): String? = safetyFile?.takeIf { it.exists() }?.readText()
+
+    private fun List<Pair<StarterItem, SeedChoice>>.toRhythms(today: Int): List<Rhythm> =
+        map { (starter, choice) ->
+            Rhythm(
+                id = UUID.randomUUID().toString(),
+                name = starter.name,
+                icon = starter.icon,
+                kind = starter.kind,
+                everyDays = starter.everyDays,
+                perWeek = starter.perWeek,
+                tiny = starter.tiny,
+                seedDay = seedDayFor(choice, today),
+                createdDay = today,
+            )
+        }
 }

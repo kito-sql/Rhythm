@@ -14,6 +14,7 @@ data class BackupPayload(
     val rhythms: List<Rhythm>,
     val logs: List<Log>,
     val settings: Settings? = null,
+    val exportedAtMs: Long? = null,
 )
 
 /**
@@ -47,6 +48,7 @@ object Backup {
                     putNullableInt("perWeek", rhythm.perWeek)
                     putNullableString("tiny", rhythm.tiny)
                     putNullableInt("seedDay", rhythm.seedDay)
+                    putNullableInt("pausedFrom", rhythm.pausedFrom)
                     putNullableInt("pausedUntil", rhythm.pausedUntil)
                     putNullableInt("skippedOn", rhythm.skippedOn)
                     putNullableInt("suggestHiddenUntil", rhythm.suggestHiddenUntil)
@@ -164,6 +166,7 @@ object Backup {
                         perWeek = perWeek,
                         tiny = obj.optNullableString("tiny"),
                         seedDay = obj.optNullableInt("seedDay", "rhythms[$i]"),
+                        pausedFrom = obj.optNullableInt("pausedFrom", "rhythms[$i]"),
                         pausedUntil = obj.optNullableInt("pausedUntil", "rhythms[$i]"),
                         skippedOn = obj.optNullableInt("skippedOn", "rhythms[$i]"),
                         suggestHiddenUntil = obj.optNullableInt("suggestHiddenUntil", "rhythms[$i]"),
@@ -220,7 +223,14 @@ object Backup {
                 null
             }
 
-            Result.success(BackupPayload(rhythms = rhythms, logs = logs, settings = settings))
+            Result.success(
+                BackupPayload(
+                    rhythms = rhythms,
+                    logs = logs,
+                    settings = settings,
+                    exportedAtMs = root.optLong("exportedAt", 0L).takeIf { it > 0L },
+                ),
+            )
         } catch (e: JSONException) {
             Result.failure(IllegalArgumentException("Invalid backup JSON: ${e.message}", e))
         } catch (e: IllegalArgumentException) {

@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import com.rhythm.core.Kind
 import kotlinx.coroutines.flow.Flow
 
@@ -28,10 +29,11 @@ interface RhythmDao {
     @Query("SELECT * FROM logs WHERE id = :id LIMIT 1")
     suspend fun getLog(id: String): LogEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Never use REPLACE here: it deletes the row first, which cascades to every log of the rhythm.
+    @Upsert
     suspend fun upsertRhythm(rhythm: RhythmEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertRhythms(rhythms: List<RhythmEntity>)
 
     @Query("DELETE FROM rhythms WHERE id = :id")
@@ -55,8 +57,20 @@ interface RhythmDao {
     @Query("UPDATE rhythms SET skippedOn = :skippedOn WHERE id = :rhythmId")
     suspend fun updateSkippedOn(rhythmId: String, skippedOn: Int?)
 
-    @Query("UPDATE rhythms SET pausedUntil = :pausedUntil WHERE id = :rhythmId")
-    suspend fun updatePausedUntil(rhythmId: String, pausedUntil: Int?)
+    @Query("UPDATE rhythms SET pausedFrom = :pausedFrom, pausedUntil = :pausedUntil WHERE id = :rhythmId")
+    suspend fun updatePause(rhythmId: String, pausedFrom: Int?, pausedUntil: Int?)
+
+    @Query("UPDATE rhythms SET archived = :archived WHERE id = :rhythmId")
+    suspend fun updateArchived(rhythmId: String, archived: Boolean)
+
+    @Query("UPDATE logs SET note = :note WHERE id = :logId")
+    suspend fun updateNote(logId: String, note: String?)
+
+    @Query("SELECT MAX(day) FROM logs WHERE rhythmId = :rhythmId AND day <= :today")
+    suspend fun lastLogDay(rhythmId: String, today: Int): Int?
+
+    @Query("SELECT COUNT(*) FROM logs WHERE rhythmId = :rhythmId AND day = :day")
+    suspend fun countLogsOn(rhythmId: String, day: Int): Int
 
     @Query("UPDATE rhythms SET hasTag = :hasTag WHERE id = :rhythmId")
     suspend fun updateHasTag(rhythmId: String, hasTag: Boolean)
@@ -93,9 +107,10 @@ interface RhythmDao {
     }
 
     @Transaction
-    suspend fun snoozeMany(rhythmIds: List<String>, untilDay: Int) {
+    suspend fun pauseMany(rhythmIds: List<String>, today: Int, untilDay: Int) {
         rhythmIds.forEach { id ->
-            updatePausedUntil(id, untilDay)
+            val rhythm = getRhythm(id)?.toDomain() ?: return@forEach
+            updatePause(id, rhythm.pauseStartOn(today, lastLogDay(id, today)), untilDay)
         }
     }
 

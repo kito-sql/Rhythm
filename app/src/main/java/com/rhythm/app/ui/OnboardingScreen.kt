@@ -48,7 +48,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,16 +95,15 @@ fun OnboardingScreen(
     }
 
     var step by rememberSaveable { mutableIntStateOf(0) }
-    val selectedKeys = remember {
+    val selectedKeys = rememberSaveable(saver = stateMapSaver()) {
         mutableStateMapOf<String, Boolean>().apply {
-            // Sensible calm default: pre-check nothing heavy, or first few from Home reset?
-            // Let users tap freely with a small clear selection pre-marked from each pack so day 1 is fast.
+            // Two from each pack, so day one is fast without being heavy.
             packs.forEach { pack ->
                 pack.items.take(2).forEach { item -> put("${pack.id}:${item.name}", true) }
             }
         }
     }
-    val seedChoices = remember { mutableStateMapOf<String, SeedChoice>() }
+    val seedChoices = rememberSaveable(saver = stateMapSaver()) { mutableStateMapOf<String, SeedChoice>() }
     var reminderOn by rememberSaveable { mutableStateOf(initialReminderOn) }
     var reminderMinute by rememberSaveable { mutableIntStateOf(initialReminderMinute) }
     var showTimePicker by rememberSaveable { mutableStateOf(false) }
@@ -301,8 +302,8 @@ fun OnboardingScreen(
                             )
                             HorizontalDivider(color = c.borderSubtle, thickness = 1.dp)
                             PromiseLine(
-                                title = "Local only, zero account",
-                                body = "Your data stays on your phone.",
+                                title = "No account, no tracking",
+                                body = "Your data lives on this phone, plus your own Android backup if you use one.",
                             )
                         }
                         Spacer(Modifier.height(8.dp))
@@ -419,7 +420,8 @@ fun OnboardingScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(chosenItems, key = { it.first }) { (key, item) ->
+                        // Weekly targets start fresh each week, so only intervals need a starting point.
+                        items(chosenItems.filter { it.second.kind == Kind.EVERY_N_DAYS }, key = { it.first }) { (key, item) ->
                             val selectedChoice = seedChoices[key] ?: SeedChoice.NOT_SURE
                             RhythmHairlineCard(
                                 modifier = Modifier.fillMaxWidth(),
@@ -506,7 +508,7 @@ fun OnboardingScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (reminderOn) "At ${formatMinutesAsClock(reminderMinute)}" else "Off",
+                                            text = if (reminderOn) "At ${formatMinutesAsClock(context, reminderMinute)}" else "Off",
                                             style = MaterialTheme.typography.titleMedium.tabular(),
                                             color = c.ink,
                                         )
@@ -650,6 +652,15 @@ fun OnboardingScreen(
         )
     }
 }
+
+/** Survives rotation and process death, unlike a plain remembered map. */
+private fun <V : Any> stateMapSaver(): Saver<SnapshotStateMap<String, V>, Any> = Saver(
+    save = { map -> HashMap(map) },
+    restore = { saved ->
+        @Suppress("UNCHECKED_CAST")
+        mutableStateMapOf<String, V>().apply { putAll(saved as Map<String, V>) }
+    },
+)
 
 @Composable
 private fun PromiseLine(title: String, body: String) {

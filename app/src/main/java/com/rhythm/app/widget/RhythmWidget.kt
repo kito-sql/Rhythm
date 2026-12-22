@@ -3,6 +3,8 @@ package com.rhythm.app.widget
 import android.content.Context
 import android.content.Intent
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,6 +47,8 @@ import com.rhythm.core.Source
 import com.rhythm.core.TodayItem
 import com.rhythm.core.TodayPlan
 import com.rhythm.core.todaySummary
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -103,19 +107,25 @@ class RhythmWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as RhythmApp
-        val (rhythms, logs) = app.repository.getSnapshot()
-        val settings = app.settingsStore.current()
-        val today = LocalDate.now().toEpochDay().toInt()
-        val weekStart = resolveWeekStart(settings)
-        val plan = todaySummary(
-            rhythms = rhythms,
-            logs = logs,
-            today = today,
-            weekStart = weekStart,
-            room = RoomSize.FULL,
-        )
+        val plans = combine(
+            app.repository.rhythms,
+            app.repository.logs,
+            app.settingsStore.settings,
+        ) { rhythms, logs, settings ->
+            todaySummary(
+                rhythms = rhythms,
+                logs = logs,
+                today = LocalDate.now().toEpochDay().toInt(),
+                weekStart = resolveWeekStart(settings),
+                room = RoomSize.FULL,
+            )
+        }
+        val initial = plans.first()
 
         provideContent {
+            // Collected inside the composition: provideGlance is not re-run while a session is alive,
+            // so data read only above would leave a finished row on screen.
+            val plan by plans.collectAsState(initial)
             RhythmWidgetContent(
                 context = context,
                 plan = plan,
@@ -304,6 +314,11 @@ class MarkDoneAction : ActionCallback {
         val rhythmId = parameters[RhythmIdKey]?.takeIf { it.isNotBlank() } ?: return
         val app = context.applicationContext as? RhythmApp ?: return
         val today = LocalDate.now().toEpochDay().toInt()
+        // Rows only show rhythms still open today, so a second tap is a stale row, not a second log.
+        if (app.repository.isLoggedOn(rhythmId, today)) {
+            RhythmWidget().updateAll(context.applicationContext)
+            return
+        }
         app.repository.logCompletion(
             rhythmId = rhythmId,
             day = today,

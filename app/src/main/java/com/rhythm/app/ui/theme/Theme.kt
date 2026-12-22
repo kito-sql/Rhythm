@@ -115,7 +115,7 @@ val LightRhythmColors = RhythmColors(
     iconFgAmber = Color(0xFF9A5518),
     dueText = Color(0xFF9E6200),
     driftText = Color(0xFFC4432E),
-    checkRing = Color(0xFF95A69E),
+    checkRing = Color(0xFF7A8C83),
 )
 
 val DarkRhythmColors = RhythmColors(
@@ -157,7 +157,7 @@ val DarkRhythmColors = RhythmColors(
     iconFgAmber = Color(0xFFD6955C),
     dueText = Color(0xFFE3A14B),
     driftText = Color(0xFFE67B67),
-    checkRing = Color(0xFF5A6E65),
+    checkRing = Color(0xFF6B8077),
 )
 
 /** Static Overpass signage typeface bundled under `res/font/`. */

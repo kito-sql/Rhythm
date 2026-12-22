@@ -6,11 +6,13 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.rhythm.app.RhythmApp
 import com.rhythm.app.data.AppTheme
+import com.rhythm.app.data.Backup
 import com.rhythm.app.data.RhythmRepository
 import com.rhythm.app.data.Settings
 import com.rhythm.app.data.SettingsStore
 import com.rhythm.app.data.resolveWeekStart
 import com.rhythm.app.nfc.NfcTags
+import com.rhythm.app.ui.components.formatShortDate
 import com.rhythm.app.notifications.ReminderScheduler
 import com.rhythm.core.Kind
 import com.rhythm.core.Log
@@ -24,9 +26,9 @@ import com.rhythm.core.StarterItem
 import com.rhythm.core.TodayItem
 import com.rhythm.core.TodayPlan
 import com.rhythm.core.WeekSummary
+import com.rhythm.core.displayItem
 import com.rhythm.core.learnedOffers
 import com.rhythm.core.todaySummary
-import com.rhythm.core.weekStartDayFor
 import com.rhythm.core.weekSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,9 +56,42 @@ sealed interface NfcWriteStatus {
     data class Error(val message: String) : NfcWriteStatus
 }
 
-data class SnackbarEvent(
+/** [undo] belongs to this message, so an Undo tap can never revert a different action. */
+class SnackbarEvent(
     val message: String,
-    val showUndo: Boolean = false,
+    val undo: (suspend () -> Unit)? = null,
+)
+
+/** What the add/edit sheet produces. */
+data class RhythmDraft(
+    val name: String,
+    val kind: Kind,
+    val everyDays: Int?,
+    val perWeek: Int?,
+    val tiny: String?,
+    /** Icon hint, or empty to pick one from the name. */
+    val icon: String,
+) {
+    fun applyTo(rhythm: Rhythm): Rhythm = rhythm.copy(
+        name = name.trim(),
+        icon = icon,
+        kind = kind,
+        everyDays = if (kind == Kind.EVERY_N_DAYS) (everyDays ?: 7).coerceAtLeast(2) else null,
+        perWeek = if (kind == Kind.PER_WEEK) (perWeek ?: 3).coerceIn(1, 7) else null,
+        tiny = tiny?.trim()?.takeIf { it.isNotEmpty() },
+    )
+}
+
+data class ArchivedRhythm(val rhythm: Rhythm, val logCount: Int)
+
+/** A parsed backup waiting for the user to confirm that it may replace the current data. */
+data class PendingRestore(
+    val json: String,
+    val rhythmCount: Int,
+    val logCount: Int,
+    val exportedAtMs: Long?,
+    val currentRhythmCount: Int,
+    val currentLogCount: Int,
 )
 
 data class RhythmUiState(
@@ -94,6 +130,7 @@ data class RhythmUiState(
     val scheduledItems: List<TodayItem> = emptyList(),
     val memoryItems: List<TodayItem> = emptyList(),
     val pausedItems: List<TodayItem> = emptyList(),
+    val archived: List<ArchivedRhythm> = emptyList(),
 ) {
     /** Today surfaces at most 1 learned-rhythm offer at a time. */
     val topOffer: Offer? get() = offers.firstOrNull()
@@ -121,7 +158,15 @@ class RhythmViewModel(
     private val _snackbarEvents = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<SnackbarEvent> = _snackbarEvents.asSharedFlow()
 
-    private var lastUndoAction: (suspend () -> Unit)? = null
+    private val _pendingRestore = MutableStateFlow<PendingRestore?>(null)
+    val pendingRestore: StateFlow<PendingRestore?> = _pendingRestore.asStateFlow()
+
+    private val _hasSafetyCopy = MutableStateFlow(repository.hasSafetyCopy())
+    val hasSafetyCopy: StateFlow<Boolean> = _hasSafetyCopy.asStateFlow()
+
+    /** Set by the Quick Settings tile: Today opens the Quick Log sheet and logs count as [Source.TILE]. */
+    private val _quickLogRequested = MutableStateFlow(false)
+    val quickLogRequested: StateFlow<Boolean> = _quickLogRequested.asStateFlow()
 
     val uiState: StateFlow<RhythmUiState> = combine(
         repository.rhythms,
@@ -137,12 +182,10 @@ class RhythmViewModel(
         val week = weekSummary(rhythms, logs, today, weekStart)
 
         // Build TodayItem snapshots for every active rhythm (for Rhythms tab & Quick Log sheet)
-        val fullUnrestrictedPlan = todaySummary(rhythms, logs, today, weekStart, RoomSize.FULL)
-        val activeById = fullUnrestrictedPlan.allActionableItems.associateBy { it.rhythm.id }.toMutableMap()
-
+        val logsByRhythm = logs.groupBy { it.rhythmId }
         val activeRhythms = rhythms.filter { !it.archived }
         val allItems = activeRhythms.map { r ->
-            activeById[r.id] ?: buildDisplayItem(r, logs, today, weekStart)
+            displayItem(r, logsByRhythm[r.id].orEmpty(), today, weekStart)
         }
 
         val scheduled = allItems
@@ -169,100 +212,61 @@ class RhythmViewModel(
             scheduledItems = scheduled,
             memoryItems = memory,
             pausedItems = paused,
+            archived = rhythms.filter { it.archived }
+                .sortedBy { it.name.lowercase() }
+                .map { ArchivedRhythm(it, logsByRhythm[it.id].orEmpty().size) },
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = RhythmUiState(loaded = false),
     )
-
-    private fun buildDisplayItem(
-        rhythm: Rhythm,
-        logs: List<Log>,
-        today: Int,
-        weekStart: DayOfWeek,
-    ): TodayItem {
-        // Re-run todaySummary on the single non-paused rhythm to keep strip math 100% consistent with :core:rhythm
-        val normalized = if (rhythm.isPausedOn(today) || rhythm.isSkippedOn(today)) {
-            rhythm.copy(pausedUntil = null, skippedOn = null)
-        } else {
-            rhythm
-        }
-        val rLogs = logs.filter { it.rhythmId == rhythm.id }
-        val mini = todaySummary(listOf(normalized), rLogs, today, weekStart, RoomSize.FULL)
-        mini.allActionableItems.firstOrNull()?.let { return it.copy(rhythm = rhythm) }
-
-        val distinctDays = rLogs.filter { it.day <= today }.map { it.day }.distinct().sortedDescending()
-        val recentAges = distinctDays.take(6).map { today - it }
-        val lastAnchor = listOfNotNull(distinctDays.firstOrNull(), rhythm.seedDay?.takeIf { it <= today }).maxOrNull()
-        val daysSince = lastAnchor?.let { today - it }
-        val label = when {
-            rhythm.isPausedOn(today) -> "Paused"
-            rhythm.kind == Kind.JUST_LOG -> when {
-                daysSince == null -> "No logs yet"
-                daysSince == 0 -> "Logged today"
-                daysSince == 1 -> "1 day ago"
-                else -> "$daysSince days ago"
-            }
-            rhythm.kind == Kind.PER_WEEK -> {
-                val target = (rhythm.perWeek ?: 1).coerceIn(1, 7)
-                "$target×/wk · done"
-            }
-            else -> {
-                val every = rhythm.everyDays ?: 7
-                if (daysSince == null) "Every $every days · not logged yet"
-                else "Every $every days · fresh"
-            }
-        }
-        val weekStartDay = weekStartDayFor(today, weekStart)
-        val weekDaysSet = rLogs.filter { it.day in weekStartDay..(weekStartDay + 6) }.map { it.day }.toSet()
-        val weekDaysDone = (0..6).map { (weekStartDay + it) in weekDaysSet }
-
-        return TodayItem(
-            rhythm = rhythm,
-            freshness = when {
-                rhythm.kind == Kind.JUST_LOG -> com.rhythm.core.Freshness.JUST_LOG
-                rhythm.kind == Kind.PER_WEEK -> com.rhythm.core.Freshness.DONE
-                else -> com.rhythm.core.Freshness.FRESH
-            },
-            daysSinceLast = daysSince,
-            dueInDays = if (rhythm.kind == Kind.EVERY_N_DAYS && daysSince != null) (rhythm.everyDays ?: 1) - daysSince else null,
-            weekDoneCount = weekDaysSet.size,
-            weekTarget = if (rhythm.kind == Kind.PER_WEEK) (rhythm.perWeek ?: 1).coerceIn(1, 7) else null,
-            weekDaysDone = if (rhythm.kind == Kind.PER_WEEK) weekDaysDone else emptyList(),
-            todayWeekIndex = (today - weekStartDay).coerceIn(0, 6),
-            recentLogDaysAgo = recentAges,
-            missedYesterday = false,
-            statusLabel = label,
-        )
-    }
 
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
     }
 
     fun refreshDay() {
-        todayFlow.value = LocalDate.now().toEpochDay().toInt()
+        val today = LocalDate.now().toEpochDay().toInt()
+        if (today != todayFlow.value) {
+            todayFlow.value = today
+            roomOverride.value = null // "Room today" is a choice for one day only.
+        }
+    }
+
+    fun requestQuickLog() {
+        _selectedTab.value = AppTab.TODAY
+        _quickLogRequested.value = true
+    }
+
+    fun onQuickLogClosed() {
+        _quickLogRequested.value = false
     }
 
     fun setRoom(room: RoomSize) {
         roomOverride.value = room
     }
 
-    fun markDone(rhythm: Rhythm, mode: Mode = Mode.FULL) {
+    /** Quick Log: any rhythm, on today or a past [day]. */
+    fun quickLog(rhythm: Rhythm, mode: Mode, day: Int) =
+        log(rhythm, mode, day, if (_quickLogRequested.value) Source.TILE else Source.APP)
+
+    fun addPastLog(rhythm: Rhythm, day: Int) = log(rhythm, Mode.FULL, day, Source.APP)
+
+    fun markDone(rhythm: Rhythm, mode: Mode = Mode.FULL) = log(rhythm, mode, todayFlow.value, Source.APP)
+
+    private fun log(rhythm: Rhythm, mode: Mode, day: Int, source: Source) {
         val today = todayFlow.value
         viewModelScope.launch {
             val log = repository.logCompletion(
                 rhythmId = rhythm.id,
-                day = today,
+                day = day.coerceAtMost(today),
                 mode = mode,
-                source = Source.APP,
+                source = source,
             )
-            lastUndoAction = {
-                repository.undoLog(log.id)
-            }
-            val label = if (mode == Mode.TINY) "${rhythm.name} · tiny win" else "${rhythm.name} · done"
-            _snackbarEvents.emit(SnackbarEvent(label, showUndo = true))
+            val what = if (mode == Mode.TINY) "tiny win" else "done"
+            val label = if (log.day == today) "${rhythm.name} · $what" else "${rhythm.name} · $what ${formatShortDate(log.day)}"
+            _snackbarEvents.emit(SnackbarEvent(label) { repository.undoLog(log.id) })
         }
     }
 
@@ -271,10 +275,11 @@ class RhythmViewModel(
         val previousSkippedOn = rhythm.skippedOn
         viewModelScope.launch {
             repository.skipToday(rhythm.id, today)
-            lastUndoAction = {
-                repository.undoSkip(rhythm.id, previousSkippedOn)
-            }
-            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} · skipped until tomorrow", showUndo = true))
+            _snackbarEvents.emit(
+                SnackbarEvent("${rhythm.name} · skipped until tomorrow") {
+                    repository.undoSkip(rhythm.id, previousSkippedOn)
+                },
+            )
         }
     }
 
@@ -282,11 +287,10 @@ class RhythmViewModel(
         val previousHidden = offer.rhythm.suggestHiddenUntil
         viewModelScope.launch {
             repository.acceptOffer(offer.rhythm.id, offer.suggestedEveryDays)
-            lastUndoAction = {
-                repository.undoAcceptOffer(offer.rhythm.id, previousHidden)
-            }
             _snackbarEvents.emit(
-                SnackbarEvent("${offer.rhythm.name} · every ${offer.suggestedEveryDays} days", showUndo = true),
+                SnackbarEvent("${offer.rhythm.name} · every ${offer.suggestedEveryDays} days") {
+                    repository.undoAcceptOffer(offer.rhythm.id, previousHidden)
+                },
             )
         }
     }
@@ -296,10 +300,11 @@ class RhythmViewModel(
         val previousHidden = offer.rhythm.suggestHiddenUntil
         viewModelScope.launch {
             repository.hideOffer(offer.rhythm.id, today)
-            lastUndoAction = {
-                repository.updateRhythm(offer.rhythm.copy(suggestHiddenUntil = previousHidden))
-            }
-            _snackbarEvents.emit(SnackbarEvent("Hidden for 30 days", showUndo = true))
+            _snackbarEvents.emit(
+                SnackbarEvent("Hidden for 30 days") {
+                    repository.setOfferHiddenUntil(offer.rhythm.id, previousHidden)
+                },
+            )
         }
     }
 
@@ -308,58 +313,41 @@ class RhythmViewModel(
         val drifting = uiState.value.todayPlan.driftingItems.map { it.rhythm }
         val toSnooze = drifting.filter { it.id !in keepIds }
         if (toSnooze.isEmpty()) return
-        val previousPauses = toSnooze.associate { it.id to it.pausedUntil }
         val untilDay = today + 2 // 3 days inclusive: today, tomorrow, day+2
         viewModelScope.launch {
-            repository.snoozeDrifting(toSnooze.map { it.id }, untilDay)
-            lastUndoAction = {
-                toSnooze.forEach { r ->
-                    repository.pauseUntil(r.id, previousPauses[r.id])
-                }
-            }
+            repository.snoozeDrifting(toSnooze.map { it.id }, today, untilDay)
             val count = toSnooze.size
             val msg = if (count == 1) "1 rhythm snoozed for 3 days" else "$count rhythms snoozed for 3 days"
-            _snackbarEvents.emit(SnackbarEvent(msg, showUndo = true))
+            _snackbarEvents.emit(SnackbarEvent(msg) { repository.restorePause(toSnooze) })
         }
     }
 
-    fun undoLast() {
-        val action = lastUndoAction ?: return
-        lastUndoAction = null
-        viewModelScope.launch {
-            action()
-        }
+    fun undo(event: SnackbarEvent) {
+        val action = event.undo ?: return
+        viewModelScope.launch { action() }
     }
 
-    fun addRhythm(
-        name: String,
-        kind: Kind,
-        everyDays: Int?,
-        perWeek: Int?,
-        tiny: String?,
-        logToday: Boolean = false,
-    ) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
+    /** Creates a rhythm and, when [logDay] is set, records its first log on that day. */
+    fun addRhythm(draft: RhythmDraft, logDay: Int? = null) {
+        if (draft.name.isBlank()) return
         val today = todayFlow.value
-        val rhythm = Rhythm(
-            id = UUID.randomUUID().toString(),
-            name = trimmed,
-            icon = "",
-            kind = kind,
-            everyDays = if (kind == Kind.EVERY_N_DAYS) (everyDays ?: 7).coerceAtLeast(2) else null,
-            perWeek = if (kind == Kind.PER_WEEK) (perWeek ?: 3).coerceIn(1, 7) else null,
-            tiny = tiny?.trim()?.takeIf { it.isNotEmpty() },
-            seedDay = null,
-            createdDay = today,
+        val rhythm = draft.applyTo(
+            Rhythm(
+                id = UUID.randomUUID().toString(),
+                name = draft.name,
+                icon = "",
+                kind = draft.kind,
+                createdDay = today,
+            ),
         )
         viewModelScope.launch {
             repository.addRhythm(rhythm)
-            if (logToday) {
-                repository.logCompletion(rhythm.id, today, Mode.FULL, Source.APP)
-                _snackbarEvents.emit(SnackbarEvent("$trimmed · logged", showUndo = false))
+            if (logDay != null) {
+                val source = if (_quickLogRequested.value) Source.TILE else Source.APP
+                repository.logCompletion(rhythm.id, logDay.coerceAtMost(today), Mode.FULL, source)
+                _snackbarEvents.emit(SnackbarEvent("${rhythm.name} · logged") { repository.deleteRhythm(rhythm.id) })
             } else {
-                _snackbarEvents.emit(SnackbarEvent("$trimmed added", showUndo = false))
+                _snackbarEvents.emit(SnackbarEvent("${rhythm.name} added"))
             }
         }
     }
@@ -367,39 +355,42 @@ class RhythmViewModel(
     fun updateRhythm(rhythm: Rhythm) {
         viewModelScope.launch {
             repository.updateRhythm(rhythm)
-            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} saved", showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} saved"))
         }
     }
 
     fun pauseRhythm(rhythm: Rhythm, untilDay: Int?) {
-        val previous = rhythm.pausedUntil
+        val today = todayFlow.value
         viewModelScope.launch {
-            repository.pauseUntil(rhythm.id, untilDay)
-            lastUndoAction = { repository.pauseUntil(rhythm.id, previous) }
+            if (untilDay == null) repository.resume(rhythm.id, today) else repository.pause(rhythm.id, today, untilDay)
             val msg = if (untilDay == null) "${rhythm.name} resumed" else "${rhythm.name} paused"
-            _snackbarEvents.emit(SnackbarEvent(msg, showUndo = true))
+            _snackbarEvents.emit(SnackbarEvent(msg) { repository.restorePause(listOf(rhythm)) })
         }
     }
 
-    fun archiveRhythm(rhythm: Rhythm) {
+    fun setArchived(rhythm: Rhythm, archived: Boolean) {
         viewModelScope.launch {
-            repository.updateRhythm(rhythm.copy(archived = true))
-            lastUndoAction = { repository.updateRhythm(rhythm.copy(archived = false)) }
-            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} archived", showUndo = true))
+            repository.setArchived(rhythm.id, archived)
+            val msg = if (archived) "${rhythm.name} archived" else "${rhythm.name} restored"
+            _snackbarEvents.emit(SnackbarEvent(msg) { repository.setArchived(rhythm.id, !archived) })
         }
+    }
+
+    fun setNote(log: Log, note: String) {
+        viewModelScope.launch { repository.setNote(log.id, note) }
     }
 
     fun deleteRhythm(rhythm: Rhythm) {
         viewModelScope.launch {
             repository.deleteRhythm(rhythm.id)
-            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} deleted", showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent("${rhythm.name} deleted"))
         }
     }
 
     fun deleteLog(log: Log) {
         viewModelScope.launch {
             repository.deleteLog(log.id)
-            _snackbarEvents.emit(SnackbarEvent("Log removed", showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent("Log removed") { repository.restoreLog(log) })
         }
     }
 
@@ -425,7 +416,7 @@ class RhythmViewModel(
         viewModelScope.launch {
             repository.importStarterPack(items, today)
             val msg = if (items.size == 1) "Added 1 rhythm" else "Added ${items.size} rhythms"
-            _snackbarEvents.emit(SnackbarEvent(msg, showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent(msg))
         }
     }
 
@@ -463,25 +454,63 @@ class RhythmViewModel(
         repository.exportJson()
     }
 
-    fun importBackupJson(json: String) {
+    /** Parses a backup and asks for confirmation. Nothing is replaced until [confirmRestore]. */
+    fun previewRestore(json: String) {
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { repository.importJson(json) }
-            result.fold(
-                onSuccess = { count ->
-                    _snackbarEvents.emit(SnackbarEvent("Restored $count rhythms", showUndo = false))
-                },
-                onFailure = { err ->
-                    _snackbarEvents.emit(
-                        SnackbarEvent("Restore failed: ${err.message ?: "invalid file"}", showUndo = false),
+            withContext(Dispatchers.Default) { Backup.decode(json) }.fold(
+                onSuccess = { payload ->
+                    val (rhythms, logs) = repository.getSnapshot()
+                    _pendingRestore.value = PendingRestore(
+                        json = json,
+                        rhythmCount = payload.rhythms.size,
+                        logCount = payload.logs.size,
+                        exportedAtMs = payload.exportedAtMs,
+                        currentRhythmCount = rhythms.size,
+                        currentLogCount = logs.size,
                     )
                 },
+                onFailure = { err -> emitRestoreFailure(err) },
             )
+        }
+    }
+
+    fun previewSafetyCopy() {
+        viewModelScope.launch {
+            val json = withContext(Dispatchers.IO) { runCatching { repository.readSafetyCopy() }.getOrNull() }
+            if (json != null) previewRestore(json) else showMessage("No earlier data to bring back")
+        }
+    }
+
+    fun cancelRestore() {
+        _pendingRestore.value = null
+    }
+
+    fun confirmRestore() {
+        val pending = _pendingRestore.value ?: return
+        _pendingRestore.value = null
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repository.importJson(pending.json) }.fold(
+                onSuccess = { count -> _snackbarEvents.emit(SnackbarEvent("Restored $count rhythms")) },
+                onFailure = { err -> emitRestoreFailure(err) },
+            )
+            _hasSafetyCopy.value = repository.hasSafetyCopy()
+        }
+    }
+
+    private suspend fun emitRestoreFailure(err: Throwable) {
+        _snackbarEvents.emit(SnackbarEvent("Restore failed: ${err.message ?: "invalid file"}"))
+    }
+
+    fun updateWeekStart(dayOfWeek: Int?) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(weekStartDayOfWeek = dayOfWeek) }
+            repository.notifySettingsChanged()
         }
     }
 
     fun showMessage(message: String) {
         viewModelScope.launch {
-            _snackbarEvents.emit(SnackbarEvent(message, showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent(message))
         }
     }
 
@@ -518,7 +547,7 @@ class RhythmViewModel(
     fun clearTagBadge(rhythm: Rhythm) {
         viewModelScope.launch {
             repository.setHasTag(rhythm.id, false)
-            _snackbarEvents.emit(SnackbarEvent("Tag badge cleared", showUndo = false))
+            _snackbarEvents.emit(SnackbarEvent("Tag badge cleared"))
         }
     }
 

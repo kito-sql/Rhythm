@@ -106,8 +106,8 @@ class EngineTest {
         assertEquals(8, soonFrom(10))
         assertEquals(11, soonFrom(14))
         assertEquals(24, soonFrom(30))
-        assertEquals(72, soonFrom(90))
-        assertEquals(144, soonFrom(180))
+        assertEquals(83, soonFrom(90)) // Lead-in is capped at 7 days
+        assertEquals(173, soonFrom(180))
     }
 
     @Test
@@ -259,7 +259,10 @@ class EngineTest {
             log("1", "walk", monToday),
             log("2", "walk", monToday, mode = Mode.TINY),
         )
-        val mon1 = todaySummary(listOf(walk), dupLogs, monToday, DayOfWeek.MONDAY, RoomSize.FULL).allActionableItems.single()
+        // Logged today: nothing more to do, so it leaves Today but stays on the Week tab.
+        assertTrue(todaySummary(listOf(walk), dupLogs, monToday, DayOfWeek.MONDAY, RoomSize.FULL).allActionableItems.isEmpty())
+        val mon1 = weekSummary(listOf(walk), dupLogs, monToday, DayOfWeek.MONDAY).quotaItems.single()
+        assertEquals("1 of 3 this week · logged today", mon1.statusLabel)
         assertEquals(1, mon1.weekDoneCount)
         assertEquals(listOf(true, false, false, false, false, false, false), mon1.weekDaysDone)
 
@@ -487,7 +490,7 @@ class EngineTest {
         assertEquals(32, offer.suggestedEveryDays)
         assertEquals(3, offer.sampleLogCount)
         assertEquals(listOf(32, 32), offer.gaps)
-        assertEquals("You haircut about every 32 days.", offer.message)
+        assertEquals("Haircut: about every 32 days.", offer.message)
     }
 
     @Test
@@ -656,6 +659,51 @@ class EngineTest {
     // -----------------------------------------------------------------------
     // Randomized invariants (1,200 cases)
     // -----------------------------------------------------------------------
+
+    @Test
+    fun pausedDaysNeverCountAsLate() {
+        val lastDone = monToday - 15
+        val r = intervalRhythm("p", "Plants", everyDays = 5, seedDay = lastDone)
+            .copy(pausedFrom = monToday - 10, pausedUntil = monToday - 1)
+        val item = todaySummary(listOf(r), emptyList(), monToday, DayOfWeek.MONDAY, RoomSize.FULL).items.single()
+        assertEquals(Freshness.DUE_TODAY, item.freshness)
+        assertEquals(15, item.daysSinceLast)
+        assertEquals(0, item.dueInDays)
+    }
+
+    @Test
+    fun backToBackPausesAreBothCredited() {
+        val first = intervalRhythm("p", "Plants", everyDays = 5, seedDay = monToday - 20)
+            .copy(pausedFrom = monToday - 15, pausedUntil = monToday - 9) // 7 days
+        val from = first.pauseStartOn(monToday, lastLogDay = null)
+        assertEquals(monToday - 7, from)
+        val second = first.copy(pausedFrom = from, pausedUntil = monToday + 2) // 3 more
+        assertEquals(10, second.pausedDaysBetween(monToday - 19, monToday + 3))
+    }
+
+    @Test
+    fun newUnloggedRhythmsStartCalmThenBecomeDue() {
+        val r = intervalRhythm("n", "Vacuum", everyDays = 7).copy(createdDay = monToday)
+        fun on(day: Int) = todaySummary(listOf(r), emptyList(), day, DayOfWeek.MONDAY, RoomSize.FULL)
+        assertEquals(0, on(monToday).needCount)
+        assertEquals(1, on(monToday).items.size)
+        assertEquals(Freshness.DUE_TODAY, on(monToday + 7).items.single().freshness)
+    }
+
+    @Test
+    fun weeklyRhythmAddedLateInTheWeekIsNotDrifting() {
+        val r = weeklyRhythm("w", "Walk", perWeek = 3).copy(createdDay = monToday + 5)
+        val item = todaySummary(listOf(r), emptyList(), monToday + 6, DayOfWeek.MONDAY, RoomSize.FULL).items.single()
+        assertEquals(Freshness.DUE_TODAY, item.freshness)
+    }
+
+    @Test
+    fun hiddenLateItemsAreReportedAsDue() {
+        val late = (1..6).map { intervalRhythm("x$it", "X$it", everyDays = 5, seedDay = monToday - 20) }
+        val plan = todaySummary(late, emptyList(), monToday, DayOfWeek.MONDAY, RoomSize.LIGHT)
+        assertEquals(4, plan.waitingCount)
+        assertEquals(4, plan.waitingDueCount)
+    }
 
     @Test
     fun randomizedInvariantsHoldAcross1200Scenarios() {

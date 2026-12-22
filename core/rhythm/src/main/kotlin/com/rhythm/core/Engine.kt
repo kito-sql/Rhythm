@@ -16,13 +16,17 @@ import kotlin.math.roundToInt
 /**
  * Day offset (inclusive) when an `EVERY_N_DAYS` rhythm enters [Freshness.DUE_SOON].
  *
- * Formula from the product plan: `n - max(1, round(n * 0.2))`, clamped safely for `n >= 1`.
- * Examples: `2 -> 1`, `3 -> 2`, `5 -> 4`, `14 -> 11`, `30 -> 24`.
+ * The lead-in is 20% of the interval, at least 1 day and at most [MAX_LEAD_DAYS], so a
+ * twice-a-year rhythm does not ask for attention for over a month.
+ * Examples: `2 -> 1`, `3 -> 2`, `5 -> 4`, `14 -> 11`, `30 -> 24`, `180 -> 173`.
  */
 fun soonFrom(everyDays: Int): Int {
     val n = everyDays.coerceAtLeast(1)
-    return (n - max(1, (n * 0.2).roundToInt())).coerceAtLeast(0)
+    return (n - (n * 0.2).roundToInt().coerceIn(1, MAX_LEAD_DAYS)).coerceAtLeast(0)
 }
+
+/** Longest "due soon" lead-in for any interval. */
+const val MAX_LEAD_DAYS = 7
 
 /** Converts an onboarding "When did you last do this?" answer into an initial seed epoch day. */
 fun seedDayFor(choice: SeedChoice, today: Int): Int? = when (choice) {
@@ -80,11 +84,13 @@ fun todaySummary(
         .toList()
 
     val allActionable = activeItems
-        .filter { it.freshness.isActionable() }
+        .filter { it.freshness.isActionable() && !(it.rhythm.kind == Kind.PER_WEEK && it.daysSinceLast == 0) }
         .sortedWith(actionableComparator)
 
     val visibleItems = allActionable.take(room.limit)
     val waitingCount = (allActionable.size - visibleItems.size).coerceAtLeast(0)
+
+    val waitingDueCount = allActionable.drop(visibleItems.size).count { it.freshness.isDueNow }
 
     val driftingCount = activeItems.count { it.freshness == Freshness.DRIFTING }
     val dueSoonCount = activeItems.count {
@@ -112,6 +118,7 @@ fun todaySummary(
         items = visibleItems,
         allActionableItems = allActionable,
         waitingCount = waitingCount,
+        waitingDueCount = waitingDueCount,
         needCount = needCount,
         calmCount = calmCount,
         driftingCount = driftingCount,
@@ -175,7 +182,7 @@ fun learnedOffers(
                     suggestedEveryDays = suggestedEveryDays,
                     sampleLogCount = window.size,
                     gaps = gaps,
-                    message = "You ${rhythm.name.lowercase()} about every $suggestedEveryDays days.",
+                    message = "${rhythm.name}: about every $suggestedEveryDays days.",
                 ),
             )
         }
@@ -323,6 +330,20 @@ fun starterPacks(): List<StarterPack> = listOf(
 // Internal evaluation helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Display state for one rhythm regardless of whether it is paused or skipped, for lists that
+ * show everything (Rhythms tab, Quick Log).
+ */
+fun displayItem(
+    rhythm: Rhythm,
+    rhythmLogs: List<Log>,
+    today: Int,
+    weekStart: DayOfWeek,
+): TodayItem {
+    val weekStartDay = weekStartDayFor(today, weekStart)
+    return evaluateItem(rhythm, rhythmLogs.filter { it.day <= today }, today, weekStartDay, today - weekStartDay)
+}
+
 private fun evaluateItem(
     rhythm: Rhythm,
     rhythmLogs: List<Log>,
@@ -355,9 +376,12 @@ private fun evaluateEveryNDays(
     val everyPrefix = if (everyDays == 1) "Every day" else "Every $everyDays days"
 
     if (lastAnchor == null) {
+        // Nobody knows when this was last done, so don't open with a pile of "due" chores: it stays
+        // visible but calm for one interval after it was added, and only then becomes due.
+        val age = today - rhythm.createdDay - rhythm.pausedDaysBetween(rhythm.createdDay + 1, today)
         return TodayItem(
             rhythm = rhythm,
-            freshness = Freshness.DUE_TODAY,
+            freshness = if (age < everyDays) Freshness.ON_TRACK else Freshness.DUE_TODAY,
             daysSinceLast = null,
             dueInDays = null,
             todayWeekIndex = todayWeekIndex,
@@ -368,19 +392,20 @@ private fun evaluateEveryNDays(
     }
 
     val daysSince = today - lastAnchor
-    val dueIn = everyDays - daysSince
+    // Paused days are frozen: they never bring the due date closer.
+    val countedDays = daysSince - rhythm.pausedDaysBetween(lastAnchor + 1, today)
+    val dueIn = everyDays - countedDays
     val leadStart = soonFrom(everyDays)
 
     val freshness = when {
         everyDays <= 1 && daysSince == 0 -> Freshness.FRESH
-        daysSince < leadStart -> Freshness.FRESH
-        daysSince < everyDays -> Freshness.DUE_SOON
-        daysSince == everyDays -> Freshness.DUE_TODAY
+        countedDays < leadStart -> Freshness.FRESH
+        countedDays < everyDays -> Freshness.DUE_SOON
+        countedDays == everyDays -> Freshness.DUE_TODAY
         else -> Freshness.DRIFTING
     }
 
-    val yesterday = today - 1
-    val missedYesterday = lastAnchor < yesterday && (yesterday - lastAnchor) >= everyDays
+    val missedYesterday = countedDays - 1 >= everyDays
 
     val statusLabel = when (freshness) {
         Freshness.DRIFTING -> {
@@ -429,17 +454,22 @@ private fun evaluatePerWeek(
     val doneCount = loggedDaysInWeek.size
     val remaining = (target - doneCount).coerceAtLeast(0)
 
+    val loggedToday = today in loggedDaysInWeek
+    // Added or paused mid-week: the full target may never have been reachable, so it can't be "late".
+    val isPartialWeek = rhythm.createdDay > weekStartDay || rhythm.pausedDaysBetween(weekStartDay, today) > 0
+
     val freshness = when {
         doneCount >= target -> Freshness.DONE
-        remaining > daysLeft -> Freshness.DRIFTING
-        remaining == daysLeft -> Freshness.DUE_TODAY
+        loggedToday -> Freshness.ON_TRACK // Nothing more to do until tomorrow.
+        remaining > daysLeft && !isPartialWeek -> Freshness.DRIFTING
+        remaining >= daysLeft -> Freshness.DUE_TODAY
         else -> Freshness.ON_TRACK
     }
 
     val doneBeforeToday = loggedDaysInWeek.count { it < today }
     val remainingYesterday = (target - doneBeforeToday).coerceAtLeast(0)
     val daysLeftYesterday = daysLeft + 1
-    val missedYesterday = todayWeekIndex > 0 &&
+    val missedYesterday = todayWeekIndex > 0 && !isPartialWeek && !loggedToday &&
         (today - 1) !in loggedDaysInWeek &&
         remaining > 0 &&
         remainingYesterday >= daysLeftYesterday
@@ -448,7 +478,7 @@ private fun evaluatePerWeek(
         Freshness.DONE -> "done"
         Freshness.DRIFTING -> "drifting"
         Freshness.DUE_TODAY -> "due today"
-        else -> "on track"
+        else -> if (loggedToday) "logged today" else "on track"
     }
 
     return TodayItem(

@@ -38,6 +38,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.rhythm.app.ui.theme.RhythmDesign
@@ -122,6 +124,7 @@ fun RhythmCheckCircle(
             .semantics {
                 this.contentDescription = contentDescription
                 this.role = Role.Checkbox
+                this.toggleableState = ToggleableState(checked)
             }
             .alpha(if (enabled) 1f else 0.45f),
         contentAlignment = Alignment.Center,
@@ -191,77 +194,66 @@ fun RhythmTinyPill(
     }
 }
 
-private enum class TileGlyph {
-    WATER_PLANT,
-    PHONE,
-    BED,
-    WALK,
-    BOOK,
-    HEALTH,
-    BROOM,
-    WRENCH,
-    KITCHEN,
-    RECYCLE,
-    DEVICE,
-    DOCUMENT,
-    SCISSORS,
-    STRETCH,
-    REPEAT,
-    WEEK,
-    LOG,
+internal enum class TileGlyph {
+    WATER_PLANT, PHONE, BED, WALK, BOOK, HEALTH, BROOM, WRENCH, KITCHEN,
+    RECYCLE, DEVICE, DOCUMENT, SCISSORS, STRETCH, REPEAT, WEEK, LOG,
 }
 
-private enum class TileTone {
-    CALM,
-    VIOLET,
-    BLUE,
-    AMBER,
-}
+internal enum class TileTone { CALM, VIOLET, BLUE, AMBER }
 
-private data class TileSpec(val glyph: TileGlyph, val tone: TileTone)
+/**
+ * One pickable icon. [id] is stored in `Rhythm.icon`. [words] are the name words that select it
+ * automatically while the user has not picked one; [aliases] are ids used by starter packs.
+ */
+internal data class RhythmIcon(
+    val id: String,
+    val label: String,
+    val glyph: TileGlyph,
+    val tone: TileTone,
+    val words: Set<String> = emptySet(),
+    val aliases: Set<String> = emptySet(),
+)
 
-private fun resolveTileSpec(name: String, kind: Kind, iconHint: String?): TileSpec {
-    val key = "${iconHint.orEmpty()} $name".lowercase(Locale.ROOT)
-    return when {
-        key.containsAny("potted_plant", "plant", "water", "garden", "flower", "herb", "lawn") ->
-            TileSpec(TileGlyph.WATER_PLANT, TileTone.CALM)
-        key.containsAny("smartphone", "backup", "back up", "laptop", "computer", "cloud", "password", "update") ->
-            TileSpec(TileGlyph.DEVICE, TileTone.BLUE)
-        key.containsAny("call", "phone", "grandma", "grandpa", "family", "mom", "dad", "friend", "voice", "message", "text") ->
-            TileSpec(TileGlyph.PHONE, TileTone.VIOLET)
-        key.containsAny("bed", "sheet", "linen", "pillow", "sleep", "laundry", "towel", "clothes") ->
-            TileSpec(TileGlyph.BED, TileTone.BLUE)
-        key.containsAny("directions_walk", "walk", "run", "jog", "hike", "bike", "cycle", "gym", "workout", "exercise", "swim") ->
-            TileSpec(TileGlyph.WALK, TileTone.AMBER)
-        key.containsAny("self_improvement", "stretch", "yoga", "meditat", "breath", "posture") ->
-            TileSpec(TileGlyph.STRETCH, TileTone.CALM)
-        key.containsAny("book", "read", "study", "journal", "write", "learn", "notes", "course") ->
-            TileSpec(TileGlyph.BOOK, TileTone.VIOLET)
-        key.containsAny("pill", "med", "vitamin", "dentist", "dentistry", "tooth", "teeth", "floss", "doctor", "health") ->
-            TileSpec(TileGlyph.HEALTH, TileTone.CALM)
-        key.containsAny("cleaning_services", "plumbing", "vacuum", "sweep", "mop", "broom", "clean", "wipe", "tidy", "sink", "drain", "bath", "dish", "dust") ->
-            TileSpec(TileGlyph.BROOM, TileTone.BLUE)
-        key.containsAny("kitchen", "fridge", "cook", "meal", "grocer", "food", "coffee", "tea", "pantry") ->
-            TileSpec(TileGlyph.KITCHEN, TileTone.AMBER)
-        key.containsAny("recycling", "recycle", "trash", "bin", "garbage", "compost", "rubbish") ->
-            TileSpec(TileGlyph.RECYCLE, TileTone.CALM)
-        key.containsAny("content_cut", "haircut", "hair", "shave", "trim", "nails", "skin") ->
-            TileSpec(TileGlyph.SCISSORS, TileTone.VIOLET)
-        key.containsAny("receipt_long", "badge", "subscription", "bill", "document", "passport", "expiry", "rent", "tax", "budget") ->
-            TileSpec(TileGlyph.DOCUMENT, TileTone.VIOLET)
-        key.containsAny("directions_car", "car", "tyre", "tire", "oil", "wrench", "fix", "repair", "filter", "battery", "tool", "maint") ->
-            TileSpec(TileGlyph.WRENCH, TileTone.AMBER)
-        kind == Kind.PER_WEEK -> TileSpec(TileGlyph.WEEK, TileTone.AMBER)
-        kind == Kind.JUST_LOG -> TileSpec(TileGlyph.LOG, TileTone.VIOLET)
-        else -> {
-            val tones = TileTone.entries
-            val fallbackTone = tones[kotlin.math.abs(name.trim().lowercase(Locale.ROOT).hashCode()) % tones.size]
-            TileSpec(TileGlyph.REPEAT, fallbackTone)
-        }
+private fun words(text: String): Set<String> = text.split(" ").toSet()
+
+/** Order matters for automatic matching: earlier entries win. */
+internal val rhythmIcons: List<RhythmIcon> = listOf(
+    RhythmIcon("device", "Device", TileGlyph.DEVICE, TileTone.BLUE, words("smartphone backup backups laptop computer cloud password passwords update updates"), setOf("smartphone")),
+    RhythmIcon("document", "Document", TileGlyph.DOCUMENT, TileTone.VIOLET, words("subscription subscriptions bill bills document documents passport expiry rent tax taxes budget card invoice"), setOf("receipt_long", "badge")),
+    RhythmIcon("health", "Health", TileGlyph.HEALTH, TileTone.CALM, words("pill pills med meds medicine medication vitamin vitamins dentist tooth teeth floss doctor health toothbrush"), setOf("dentistry")),
+    RhythmIcon("plant", "Plant", TileGlyph.WATER_PLANT, TileTone.CALM, words("plant plants garden flower flowers herbs lawn water"), setOf("potted_plant")),
+    RhythmIcon("phone", "Phone", TileGlyph.PHONE, TileTone.VIOLET, words("call phone grandma grandpa family mom mum dad friend friends message text"), setOf("call")),
+    RhythmIcon("bed", "Bed", TileGlyph.BED, TileTone.BLUE, words("bed sheet sheets linen pillow pillows sleep laundry towel towels clothes")),
+    RhythmIcon("walk", "Movement", TileGlyph.WALK, TileTone.AMBER, words("walk run running jog hike bike cycle gym workout exercise swim"), setOf("directions_walk")),
+    RhythmIcon("stretch", "Stretch", TileGlyph.STRETCH, TileTone.CALM, words("stretch stretching yoga meditate meditation breathe posture"), setOf("self_improvement")),
+    RhythmIcon("book", "Book", TileGlyph.BOOK, TileTone.VIOLET, words("book books read reading study journal write learn notes course")),
+    RhythmIcon("clean", "Cleaning", TileGlyph.BROOM, TileTone.BLUE, words("vacuum sweep mop broom clean cleaning wipe tidy sink drain bath bathroom dishes dust"), setOf("cleaning_services", "plumbing")),
+    RhythmIcon("kitchen", "Kitchen", TileGlyph.KITCHEN, TileTone.AMBER, words("kitchen fridge cook cooking meal meals grocery groceries food coffee tea pantry")),
+    RhythmIcon("recycle", "Recycling", TileGlyph.RECYCLE, TileTone.CALM, words("recycling recycle trash bin bins garbage compost rubbish"), setOf("recycling")),
+    RhythmIcon("scissors", "Grooming", TileGlyph.SCISSORS, TileTone.VIOLET, words("haircut hair shave trim nails skin barber"), setOf("content_cut")),
+    RhythmIcon("wrench", "Repair", TileGlyph.WRENCH, TileTone.AMBER, words("car tyre tyres tire tires oil wrench fix repair filter filters battery batteries tool tools maintenance"), setOf("directions_car")),
+    RhythmIcon("repeat", "Circle", TileGlyph.REPEAT, TileTone.CALM),
+    RhythmIcon("bars", "Bars", TileGlyph.WEEK, TileTone.AMBER),
+    RhythmIcon("dots", "Dots", TileGlyph.LOG, TileTone.VIOLET),
+)
+
+private fun byId(id: String) = rhythmIcons.first { it.id == id }
+
+private val wordSplitter = Regex("[^\\p{L}\\p{N}]+")
+
+/** The picked icon if there is one, otherwise the first icon matching a whole word of [name]. */
+internal fun resolveRhythmIcon(name: String, kind: Kind, iconHint: String?): RhythmIcon {
+    if (!iconHint.isNullOrEmpty()) {
+        rhythmIcons.firstOrNull { it.id == iconHint || iconHint in it.aliases }?.let { return it }
     }
+    val nameWords = name.lowercase(Locale.ROOT).split(wordSplitter)
+    return rhythmIcons.firstOrNull { icon -> nameWords.any { it in icon.words } }
+        ?: when (kind) {
+            Kind.PER_WEEK -> byId("bars")
+            Kind.JUST_LOG -> byId("dots")
+            Kind.EVERY_N_DAYS -> byId("repeat")
+        }
 }
-
-private fun String.containsAny(vararg needles: String): Boolean = needles.any { this.contains(it) }
 
 /**
  * Deterministic low-saturation rounded-square icon tile matching the Rhythm v2 card language.
@@ -271,14 +263,14 @@ private fun String.containsAny(vararg needles: String): Boolean = needles.any { 
 fun RhythmIconTile(
     name: String,
     kind: Kind,
-    freshness: Freshness? = null,
     modifier: Modifier = Modifier,
+    freshness: Freshness? = null,
     iconHint: String? = null,
     size: Dp = 44.dp,
     cornerRadius: Dp = 12.dp,
 ) {
     val c = RhythmDesign.colors
-    val spec = remember(name, kind, iconHint) { resolveTileSpec(name, kind, iconHint) }
+    val spec = remember(name, kind, iconHint) { resolveRhythmIcon(name, kind, iconHint) }
     val (bg, fg) = when (spec.tone) {
         TileTone.CALM -> c.iconBgCalm to c.iconFgCalm
         TileTone.VIOLET -> c.iconBgViolet to c.iconFgViolet

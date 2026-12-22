@@ -40,6 +40,7 @@ class RhythmRepositoryTest {
     private lateinit var settingsFile: File
     private lateinit var settingsStore: SettingsStore
     private lateinit var repository: RhythmRepository
+    private val safetyFile = File.createTempFile("rhythm_safety_", ".json").also { it.delete() }
     private var dataChangedCount = 0
     private val scheduledSettings = mutableListOf<Settings>()
 
@@ -62,6 +63,7 @@ class RhythmRepositoryTest {
             settingsStore = settingsStore,
             onDataChanged = { dataChangedCount++ },
             onScheduleChanged = { scheduledSettings.add(it) },
+            safetyFile = safetyFile,
         )
     }
 
@@ -69,6 +71,7 @@ class RhythmRepositoryTest {
     fun tearDown() {
         db.close()
         settingsFile.delete()
+        safetyFile.delete()
     }
 
     @Test
@@ -106,6 +109,48 @@ class RhythmRepositoryTest {
         assertEquals(2, repository.logs.first().size)
         repository.undoLog(log2.id)
         assertEquals(listOf(log1.id), repository.logs.first().map { it.id })
+    }
+
+    @Test
+    fun editingAndArchivingKeepHistory() = runTest {
+        val r = repository.addRhythm(
+            Rhythm(id = UUID.randomUUID().toString(), name = "Plants", icon = "", kind = Kind.EVERY_N_DAYS, everyDays = 5),
+        )
+        repeat(3) { repository.logCompletion(r.id, day = 20000 + it) }
+
+        repository.updateRhythm(r.copy(name = "Water plants"))
+        assertEquals(3, repository.logs.first().size)
+        repository.setArchived(r.id, true)
+        repository.setArchived(r.id, false)
+        assertEquals(3, repository.logs.first().size)
+        assertEquals("Water plants", repository.getRhythm(r.id)?.name)
+    }
+
+    @Test
+    fun removedLogCanBeRestoredWithItsNote() = runTest {
+        val r = repository.addRhythm(
+            Rhythm(id = UUID.randomUUID().toString(), name = "Plants", icon = "", kind = Kind.JUST_LOG),
+        )
+        val log = repository.logCompletion(r.id, day = 20000)
+        repository.setNote(log.id, " Balcony too ")
+        val saved = repository.getLog(log.id)!!
+        assertEquals("Balcony too", saved.note)
+        repository.deleteLog(log.id)
+        repository.restoreLog(saved)
+        assertEquals(listOf(saved), repository.logs.first())
+    }
+
+    @Test
+    fun restoreKeepsASafetyCopyOfWhatItReplaced() = runTest {
+        val empty = repository.exportJson()
+        repository.addRhythm(
+            Rhythm(id = UUID.randomUUID().toString(), name = "Plants", icon = "", kind = Kind.JUST_LOG),
+        )
+        assertTrue(repository.importJson(empty).isSuccess)
+        assertTrue(repository.rhythms.first().isEmpty())
+
+        assertTrue(repository.importJson(repository.readSafetyCopy()!!).isSuccess)
+        assertEquals("Plants", repository.rhythms.first().single().name)
     }
 
     @Test
@@ -161,12 +206,27 @@ class RhythmRepositoryTest {
         val b = repository.addRhythm(
             Rhythm(id = UUID.randomUUID().toString(), name = "B", icon = "b", kind = Kind.EVERY_N_DAYS, everyDays = 7),
         )
-        repository.snoozeDrifting(listOf(a.id, b.id), untilDay = 20002)
+        repository.snoozeDrifting(listOf(a.id, b.id), today = 20000, untilDay = 20002)
         assertEquals(20002, repository.getRhythm(a.id)?.pausedUntil)
         assertEquals(20002, repository.getRhythm(b.id)?.pausedUntil)
 
-        repository.pauseUntil(a.id, null)
-        assertNull(repository.getRhythm(a.id)?.pausedUntil)
+        // Resuming two days in keeps credit for the two paused days.
+        repository.resume(a.id, today = 20002)
+        val resumed = repository.getRhythm(a.id)!!
+        assertFalse(resumed.isPausedOn(20002))
+        assertEquals(2, resumed.pausedDaysBetween(19990, 20002))
+
+        // Pausing again and resuming the same day adds nothing, but keeps the earlier 3 days.
+        repository.pause(b.id, today = 20010, untilDay = 20016)
+        repository.resume(b.id, today = 20010)
+        assertEquals(3, repository.getRhythm(b.id)!!.pausedDaysBetween(19990, 20010))
+
+        val fresh = repository.addRhythm(
+            Rhythm(id = UUID.randomUUID().toString(), name = "C", icon = "", kind = Kind.JUST_LOG, createdDay = 20000),
+        )
+        repository.pause(fresh.id, today = 20000, untilDay = 20006)
+        repository.resume(fresh.id, today = 20000)
+        assertNull(repository.getRhythm(fresh.id)?.pausedUntil)
     }
 
     @Test

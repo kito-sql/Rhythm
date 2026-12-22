@@ -131,11 +131,12 @@ private fun IntervalStrip(
         }
 
         val past = max(every * 2, since + 3).toFloat()
-        val fut = (max(0, every - since) + 2).toFloat()
+        val dueIn = item.dueInDays ?: (every - since) // Includes paused days.
+        val fut = (max(0, dueIn) + 2).toFloat()
         val span = (past + fut).coerceAtLeast(1f)
         fun xOf(daysAgo: Float): Float = pad + ((past - daysAgo) / span) * usableW
 
-        val dueAgo = (since - every).toFloat()
+        val dueAgo = -dueIn.toFloat()
         val startX = xOf(since.toFloat())
         val dueX = xOf(dueAgo)
         val nowX = xOf(0f)

@@ -84,7 +84,7 @@ enum class Freshness {
     /** Past interval (`daysSince > everyDays`) or weekly quota remaining > days left. */
     DRIFTING,
 
-    /** Weekly quota still has slack (`0 < remaining < daysLeft`). */
+    /** Weekly quota still has slack, or a new interval rhythm awaiting its first log. Visible but calm. */
     ON_TRACK,
 
     /** Weekly quota met (`doneCount >= target`). */
@@ -97,6 +97,10 @@ enum class Freshness {
     /** True when the rhythm should count toward "need you" in the Today header. */
     val needsAttention: Boolean
         get() = this == DRIFTING || this == DUE_TODAY || this == DUE_SOON
+
+    /** True when the rhythm is due now or late. Only these are worth a notification. */
+    val isDueNow: Boolean
+        get() = this == DRIFTING || this == DUE_TODAY
 }
 
 /** Answer to "When did you last do this?" during onboarding or starter-pack import. */
@@ -121,6 +125,8 @@ data class Rhythm(
     val perWeek: Int? = null,
     val tiny: String? = null,
     val seedDay: Int? = null,
+    /** First day of the latest pause. Kept after the pause ends so paused days never count as late. */
+    val pausedFrom: Int? = null,
     val pausedUntil: Int? = null,
     val skippedOn: Int? = null,
     val suggestHiddenUntil: Int? = null,
@@ -128,8 +134,24 @@ data class Rhythm(
     val archived: Boolean = false,
     val createdDay: Int = 0,
 ) {
-    /** True when paused on [today] (`pausedUntil` is inclusive or exclusive per engine rule; see REVIEW.md). */
+    /** True when paused on [today] (`pausedUntil` is inclusive). */
     fun isPausedOn(today: Int): Boolean = pausedUntil != null && today <= pausedUntil
+
+    /** Number of paused days inside the inclusive range [first]..[last]. */
+    fun pausedDaysBetween(first: Int, last: Int): Int {
+        val from = pausedFrom ?: return 0
+        val until = pausedUntil ?: return 0
+        return (minOf(until, last) - maxOf(from, first) + 1).coerceAtLeast(0)
+    }
+
+    /**
+     * `pausedFrom` for a pause that begins on [today]. Days from an earlier pause since [lastLogDay]
+     * are folded in by starting earlier, so back-to-back pauses are all credited.
+     */
+    fun pauseStartOn(today: Int, lastLogDay: Int?): Int {
+        val anchor = listOfNotNull(lastLogDay, seedDay?.takeIf { it <= today }).maxOrNull() ?: createdDay
+        return today - pausedDaysBetween(anchor + 1, today - 1)
+    }
 
     /** True when skipped on [today] (hides from Today until tomorrow without writing a log). */
     fun isSkippedOn(today: Int): Boolean = skippedOn == today
@@ -158,7 +180,7 @@ data class TodayItem(
     /** Days since most recent log or [Rhythm.seedDay]; `null` if neither exists. */
     val daysSinceLast: Int?,
     /**
-     * For [Kind.EVERY_N_DAYS]: `everyDays - daysSinceLast` (negative means days late).
+     * For [Kind.EVERY_N_DAYS]: `everyDays - daysSinceLast`, plus any paused days (negative means late).
      * `null` for [Kind.PER_WEEK] and [Kind.JUST_LOG].
      */
     val dueInDays: Int?,
@@ -189,6 +211,8 @@ data class TodayPlan(
     val allActionableItems: List<TodayItem>,
     /** Number of actionable items deferred past [room] ("X more can wait until tomorrow"). */
     val waitingCount: Int,
+    /** How many of [waitingCount] are due today or late, so the UI never says they "can wait". */
+    val waitingDueCount: Int = 0,
     /** Count of active rhythms with [Freshness.needsAttention] == true. */
     val needCount: Int,
     /** Count of active rhythms currently calm (`FRESH`, `ON_TRACK`, `DONE`, `JUST_LOG`). */

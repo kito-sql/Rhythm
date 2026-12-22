@@ -3,12 +3,19 @@ package com.rhythm.app.ui
 import android.Manifest
 import android.app.Application
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import com.rhythm.app.data.Settings
+import com.rhythm.app.ui.components.resolveRhythmIcon
 import com.rhythm.app.ui.theme.RhythmTheme
 import com.rhythm.core.Kind
 import com.rhythm.core.Log
@@ -84,7 +91,8 @@ class RhythmScreensTest {
                     onAcceptOffer = { acceptedOffer = true },
                     onHideOffer = {},
                     onSnoozeDrifting = {},
-                    onAddAndLogMemory = {},
+                    onQuickLog = { _, _, _ -> },
+                    onAddAndLogMemory = { _, _ -> },
                 )
             }
         }
@@ -92,7 +100,7 @@ class RhythmScreensTest {
         rule.onNodeWithText("4 need you · 3 calm").assertIsDisplayed()
         rule.onNodeWithText("Water plants").assertIsDisplayed()
         rule.onNodeWithText("2 more can wait until tomorrow").assertIsDisplayed()
-        rule.onNodeWithText("You haircut about every 32 days.").assertIsDisplayed()
+        rule.onNodeWithText("Haircut: about every 32 days.").assertIsDisplayed()
 
         rule.onNodeWithText("Light").performClick()
         assertEquals(RoomSize.LIGHT, clickedRoom)
@@ -121,14 +129,15 @@ class RhythmScreensTest {
                     onAcceptOffer = {},
                     onHideOffer = {},
                     onSnoozeDrifting = {},
-                    onAddAndLogMemory = {},
+                    onQuickLog = { _, _, _ -> },
+                    onAddAndLogMemory = { _, _ -> },
                 )
             }
         }
 
         rule.onNodeWithText("All calm · 0 fresh").assertIsDisplayed()
-        rule.onNodeWithText("Everything is fresh").assertIsDisplayed()
-        rule.onNodeWithText("Take the rest of today off.").assertIsDisplayed()
+        rule.onNodeWithText("Nothing to track yet").assertIsDisplayed()
+        rule.onNodeWithText("Tap + to log something you did.").assertIsDisplayed()
     }
 
     @Test
@@ -196,6 +205,7 @@ class RhythmScreensTest {
                     onUpdateReduceMotion = {},
                     onExportJson = { "{}" },
                     onImportJson = {},
+                    onUpdateWeekStart = {},
                     onImportStarterPack = {},
                     onShowMessage = {},
                 )
@@ -206,7 +216,9 @@ class RhythmScreensTest {
         rule.onNodeWithText("Calm daily check-in").assertIsDisplayed()
         rule.onNodeWithText("Default room for today").assertIsDisplayed()
         rule.onNodeWithText("Reduce motion").assertIsDisplayed()
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Export JSON backup"))
         rule.onNodeWithText("Export JSON backup").assertIsDisplayed()
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Restore JSON backup"))
         rule.onNodeWithText("Restore JSON backup").assertIsDisplayed()
     }
 
@@ -222,14 +234,17 @@ class RhythmScreensTest {
                     scheduledItems = plan.allActionableItems,
                     memoryItems = emptyList(),
                     pausedItems = emptyList(),
+                    archived = emptyList(),
                     logs = logs,
                     today = today,
                     writingTagFor = null,
                     nfcWriteStatus = NfcWriteStatus.Idle,
-                    onAddRhythm = { _, _, _, _, _ -> },
+                    onAddRhythm = {},
                     onUpdateRhythm = {},
                     onPauseRhythm = { _, _ -> },
-                    onArchiveRhythm = {},
+                    onSetArchived = { _, _ -> },
+                    onAddPastLog = { _, _ -> },
+                    onSetNote = { _, _ -> },
                     onDeleteRhythm = {},
                     onDeleteLog = {},
                     onStartNfcWrite = {},
@@ -249,5 +264,120 @@ class RhythmScreensTest {
 
         rule.onNodeWithText("Rewrite NFC tag").assertIsDisplayed()
         rule.onNodeWithText("Clear badge").assertIsDisplayed()
+    }
+
+    @Test
+    fun undoAfterSwipeSkipDoesNotSkipAgain() {
+        val rhythm = mutableStateOf(sampleRhythms().first())
+        var skips = 0
+        rule.setContent {
+            val plan = todaySummary(listOf(rhythm.value), sampleLogs(), today, DayOfWeek.MONDAY, RoomSize.NORMAL)
+            RhythmTheme {
+                TodayScreen(
+                    plan = plan,
+                    topOffer = null,
+                    allActiveItems = plan.allActionableItems,
+                    reduceMotion = true,
+                    onRoomChange = {},
+                    onMarkDone = { _, _ -> },
+                    onSkip = {
+                        skips++
+                        rhythm.value = rhythm.value.copy(skippedOn = today)
+                    },
+                    onAcceptOffer = {},
+                    onHideOffer = {},
+                    onSnoozeDrifting = {},
+                    onQuickLog = { _, _, _ -> },
+                    onAddAndLogMemory = { _, _ -> },
+                )
+            }
+        }
+        rule.onNodeWithText("Water plants").performTouchInput {
+            down(center)
+            repeat(12) { moveBy(Offset(-55f, 0f)) }
+            up()
+        }
+        rule.waitForIdle()
+        assertEquals(1, skips)
+
+        rule.runOnIdle { rhythm.value = rhythm.value.copy(skippedOn = null) }
+        rule.waitForIdle()
+        assertEquals(1, skips)
+        rule.onNodeWithText("Water plants").assertIsDisplayed()
+    }
+
+    @Test
+    fun hiddenLateItemsAreNotSaidToWait() {
+        val late = (1..4).map { Rhythm("x$it", "Late $it", "", Kind.EVERY_N_DAYS, everyDays = 5, seedDay = today - 20) }
+        val plan = todaySummary(late, emptyList(), today, DayOfWeek.MONDAY, RoomSize.LIGHT)
+        rule.setContent {
+            RhythmTheme {
+                TodayScreen(
+                    plan, null, plan.allActionableItems, true, {}, { _, _ -> }, {}, {}, {}, {},
+                    onQuickLog = { _, _, _ -> }, onAddAndLogMemory = { _, _ -> },
+                )
+            }
+        }
+        rule.onNodeWithText("2 more hidden, 2 due").assertIsDisplayed()
+        rule.onNodeWithText("Show all").assertIsDisplayed()
+    }
+
+    @Test
+    fun weekCardNeverCallsADriftedWeekSteady() {
+        val walk = Rhythm("w", "Walk", "", Kind.PER_WEEK, perWeek = 3)
+        val summary = weekSummary(listOf(walk), emptyList(), today + 6, DayOfWeek.MONDAY)
+        rule.setContent { RhythmTheme { WeekScreen(summary) } }
+        rule.onNodeWithText("Most drifted").assertIsDisplayed()
+        rule.onNodeWithText("Walk drifted behind this week.").assertIsDisplayed()
+    }
+
+    @Test
+    fun iconsMatchWholeWordsAndRespectThePick() {
+        fun icon(name: String, hint: String = "") = resolveRhythmIcon(name, Kind.EVERY_N_DAYS, hint).id
+        assertEquals("document", icon("Pay credit card"))
+        assertEquals("wrench", icon("Wash car"))
+        assertEquals("repeat", icon("Scarf"))
+        assertEquals("book", icon("Wash car", "book"))
+        assertEquals("bed", icon("Wash sheets", "bed"))
+        assertEquals("plant", icon("Anything", "potted_plant"))
+    }
+
+    @Test
+    fun onboardingPicksSurviveRecreation() {
+        val restoration = StateRestorationTester(rule)
+        restoration.setContent {
+            RhythmTheme { OnboardingScreen(initialReminderOn = false, initialReminderMinute = 540, onFinish = { _, _, _ -> }) }
+        }
+        rule.onNodeWithText("Pick starter rhythms").performClick()
+        rule.onNodeWithText("Wash sheets").performClick()
+        rule.onNodeWithText("Next (5)").assertIsDisplayed()
+        restoration.emulateSavedInstanceStateRestore()
+        rule.onNodeWithText("Next (5)").assertIsDisplayed()
+    }
+
+    @Test
+    fun restoreAsksBeforeReplacing() {
+        var confirmed = false
+        rule.setContent {
+            RhythmTheme {
+                SettingsScreen(
+                    settings = Settings(),
+                    onUpdateReminder = { _, _ -> },
+                    onUpdateDefaultRoom = {},
+                    onUpdateTheme = {},
+                    onUpdateReduceMotion = {},
+                    onExportJson = { "{}" },
+                    onImportJson = {},
+                    onUpdateWeekStart = {},
+                    onImportStarterPack = {},
+                    onShowMessage = {},
+                    pendingRestore = PendingRestore("{}", 5, 30, null, currentRhythmCount = 8, currentLogCount = 120),
+                    onConfirmRestore = { confirmed = true },
+                )
+            }
+        }
+        rule.onNodeWithText("Your 8 rhythms and 120 logs will be replaced", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Replace").performClick()
+        assertTrue(confirmed)
     }
 }

@@ -139,3 +139,14 @@ Plan rule: *"After 2 or more days with no logs while something drifted, Today of
   - `overpass_semibold.ttf` (215,608 bytes)
   - `overpass_extrabold.ttf` (215,216 bytes)
 - **JDK Toolchain:** Beta's `gradle/gradle-daemon-jvm.properties` pins `toolchainVersion=25` while system `java -version` is OpenJDK 21; check Gradle wrapper execution before assuming system JDK is used.
+
+---
+
+## 5. Decisions after the December 2026 audit (these override the sections above)
+- **Lead-in** is capped at 7 days (`MAX_LEAD_DAYS`). Reminders cover only due-today and late items.
+- **Paused days never count as late.** `pausedFrom` stays after a pause ends (database v2).
+- **Unlogged, unseeded rhythms** start calm and become due one interval after they were added.
+- **Weekly rhythms logged today** leave Today. Weeks joined or paused midway are never "drifting".
+- **Never use `OnConflictStrategy.REPLACE` on `rhythms`**: it cascades and deletes every log.
+- **Theme**: the shipped palette is matte green, not the original Enamel blue. No rings or percentages.
+- **Android backup stays on**, and the app says so instead of claiming data never leaves the phone.

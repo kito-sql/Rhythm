@@ -1,6 +1,7 @@
 package com.rhythm.app.notifications
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -129,9 +130,25 @@ class ReminderScheduler(private val context: Context) {
         )
     }
 
+    /**
+     * Schedules only if nothing is armed yet. Called on every process start, where rescheduling
+     * inside today's delivery window would push today's reminder to tomorrow.
+     */
+    fun ensureScheduled(settings: Settings) {
+        val armed = PendingIntent.getBroadcast(
+            appContext,
+            NotifyConstants.dailyAlarmRequestCode(),
+            dailyReminderIntent(),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (armed == null) scheduleDaily(settings)
+    }
+
     fun cancelDaily() {
         val alarmManager = appContext.getSystemService(AlarmManager::class.java) ?: return
-        alarmManager.cancel(dailyReminderPendingIntent())
+        val pendingIntent = dailyReminderPendingIntent()
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
     }
 
     fun cancelReminderNotification() {
@@ -156,8 +173,11 @@ class ReminderScheduler(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission") // Guarded by canPostNotifications().
     fun showDailyReminder(plan: TodayPlan) {
-        if (plan.needCount <= 0) {
+        // "Due soon" is visible in the app but is not worth a notification.
+        val readyNames = plan.allActionableItems.filter { it.freshness.isDueNow }.map { it.rhythm.name }
+        if (readyNames.isEmpty()) {
             // Silent when calm — clear any stale reminder notification.
             cancelReminderNotification()
             return
@@ -166,16 +186,7 @@ class ReminderScheduler(private val context: Context) {
 
         ensureChannels()
 
-        val readyNames = plan.allActionableItems
-            .filter { it.freshness.needsAttention }
-            .map { it.rhythm.name }
-            .ifEmpty { plan.allActionableItems.map { it.rhythm.name } }
-
         val body = formatCalmReminderBody(readyNames)
-        if (body.isEmpty()) {
-            cancelReminderNotification()
-            return
-        }
 
         val openIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -187,10 +198,10 @@ class ReminderScheduler(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val title = if (plan.needCount == 1) {
+        val title = if (readyNames.size == 1) {
             "1 rhythm needs you"
         } else {
-            "${plan.needCount} rhythms need you"
+            "${readyNames.size} rhythms need you"
         }
 
         val notification = NotificationCompat.Builder(appContext, NotifyConstants.CHANNEL_REMINDERS)
@@ -201,7 +212,6 @@ class ReminderScheduler(private val context: Context) {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(contentPi)
             .setAutoCancel(true)
-            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .build()
 
@@ -211,6 +221,7 @@ class ReminderScheduler(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission") // Guarded by canPostNotifications().
     fun showNfcUndoNotification(rhythmName: String, logId: String, mode: Mode) {
         if (!canPostNotifications()) return
 
@@ -260,14 +271,16 @@ class ReminderScheduler(private val context: Context) {
         }
     }
 
-    private fun dailyReminderPendingIntent(): PendingIntent {
-        val intent = Intent(appContext, ReminderReceiver::class.java).apply {
+    private fun dailyReminderIntent(): Intent =
+        Intent(appContext, ReminderReceiver::class.java).apply {
             action = NotifyConstants.ACTION_DAILY_REMINDER
         }
+
+    private fun dailyReminderPendingIntent(): PendingIntent {
         return PendingIntent.getBroadcast(
             appContext,
             NotifyConstants.dailyAlarmRequestCode(),
-            intent,
+            dailyReminderIntent(),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }

@@ -51,7 +51,7 @@ fun WeekScreen(
 ) {
     val c = RhythmDesign.colors
     val dateRange = "${formatShortDate(summary.weekStartDay)} – ${formatShortDate(summary.weekEndDay)}"
-    val hasDrift = summary.mostDriftedRhythm != null && summary.mostDriftedDaysLate > 0
+    val hasDrift = summary.mostDriftedRhythm != null
 
     Column(
         modifier = modifier
@@ -173,7 +173,11 @@ fun WeekScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    text = if (hasDrift) "Most drifted" else "Steady",
+                                    text = when {
+                                        hasDrift -> "Most drifted"
+                                        summary.totalLogs > 0 -> "Steady"
+                                        else -> "Quiet so far"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (hasDrift) c.driftText else c.accent,
                                 )

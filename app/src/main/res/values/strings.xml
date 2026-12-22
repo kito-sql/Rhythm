@@ -11,6 +11,9 @@
     <string name="widget_name">Rhythm</string>
     <string name="widget_description">Shows what needs you next and lets you tap Done.</string>
 
+    <!-- Quick Settings tile -->
+    <string name="tile_name">Log a rhythm</string>
+
     <!-- Notifications -->
     <string name="channel_reminder_name">Daily check-in</string>
     <string name="channel_reminder_desc">Calm reminder when rhythms are due. Silent when all fresh.</string>
