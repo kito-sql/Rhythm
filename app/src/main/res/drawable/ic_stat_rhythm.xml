@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:tint="#FFFFFF"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Monochrome rhythm-strip status bar silhouette: rail, two circular stops, and today tick. -->
+    <!-- No translucent or overlapping stacked shapes so Android 8+ alpha-only stripping stays crisp. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M2,11.2 L4.1,11.2 L4.1,12.8 L2,12.8 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.5,9.6 A2.4,2.4 0 1,0 6.5,14.4 A2.4,2.4 0 1,0 6.5,9.6 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8.9,11.2 L11.1,11.2 L11.1,12.8 L8.9,12.8 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M13.5,9.6 A2.4,2.4 0 1,0 13.5,14.4 A2.4,2.4 0 1,0 13.5,9.6 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15.9,11.2 L19.0,11.2 L19.0,12.8 L15.9,12.8 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M19.0,6.0 L21.6,6.0 L21.6,18.0 L19.0,18.0 Z" />
+
+</vector>

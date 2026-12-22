@@ -1,0 +1,43 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Matte charcoal-green rhythm strip motif inside adaptive safe zone (24..84). -->
+    <!-- Base rail -->
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M24,52 L84,52 L84,56 L24,56 Z" />
+
+    <!-- Active interval bar between past stop and due mark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,51 L62,51 L62,57 L34,57 Z" />
+
+    <!-- Warm muted amber lead-in segment approaching today -->
+    <path
+        android:fillColor="#E3A14B"
+        android:pathData="M62,51 L74,51 L74,57 L62,57 Z" />
+
+    <!-- Past stop 1 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,47 A7,7 0 1,0 34,61 A7,7 0 1,0 34,47 Z" />
+
+    <!-- Past stop 2 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,48 A6,6 0 1,0 54,60 A6,6 0 1,0 54,48 Z" />
+
+    <!-- Dashed due mark -->
+    <path
+        android:fillColor="#AADBC3"
+        android:pathData="M62,38 L65,38 L65,45 L62,45 Z M62,63 L65,63 L65,70 L62,70 Z" />
+
+    <!-- Today marker -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M73,37 L78,37 L78,71 L73,71 Z" />
+
+</vector>

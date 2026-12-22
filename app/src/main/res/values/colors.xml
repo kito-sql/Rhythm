@@ -1,0 +1,9 @@
+<resources>
+    <color name="rhythm_bg">#F3F6F4</color>
+    <color name="rhythm_bg_dark">#0D1512</color>
+    <color name="rhythm_shell">#FFFFFF</color>
+    <color name="rhythm_shell_dark">#15201C</color>
+    <color name="rhythm_accent">#1F6E4E</color>
+    <color name="rhythm_accent_dark">#56BA8C</color>
+    <color name="launcher_bg">#15201C</color>
+</resources>
